@@ -55,7 +55,7 @@ p { margin: 6px 0; }
 .output label { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .output input { width: 300px; max-width: 40vw; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 
-main { padding: 24px; max-width: 1400px; margin: 0 auto; }
+main { padding: 24px; }
 .section-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
 .count {
   font-size: 12px; font-weight: 600; color: var(--muted);

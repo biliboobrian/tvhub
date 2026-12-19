@@ -119,3 +119,9 @@ func Kinds(category string) []string {
 	}
 	return out
 }
+
+// TitleKey reduces a programme title to a comparison key: case, accents and
+// punctuation do not count.
+func TitleKey(title string) string {
+	return strings.TrimSpace(fold(title))
+}

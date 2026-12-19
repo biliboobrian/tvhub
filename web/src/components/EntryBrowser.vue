@@ -1,10 +1,17 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { api, attempt, notify, play } from '../api.js'
+import { api, attempt, notify, play, ui } from '../api.js'
 import { QUALITIES, VERDICTS, codecs, langLabel, mbps, profileLabel, quality, summary, when } from '../tests.js'
 
-const props = defineProps({ playlist: Object })
+// Without a playlist, the browser searches every playlist and Stalker box.
+const props = defineProps({ playlist: { type: Object, default: null } })
 const emit = defineEmits(['back'])
+const everywhere = !props.playlist
+const base = everywhere ? '/api/search' : `/api/playlists/${props.playlist.id}`
+const entriesUrl = everywhere ? base : `${base}/entries`
+const idsUrl = everywhere ? `${base}/ids` : `${base}/entry-ids`
+/** The most streams one click may send to the test from the global search. */
+const MAX_GLOBAL_TEST = 5000
 
 const ALL = '\u0000all'
 const PAGE_SIZES = [50, 100, 200, 500]
@@ -77,13 +84,27 @@ function resetFilters() {
 }
 
 async function loadLanguages() {
-  languages.value = (await attempt(() => api.get(`/api/playlists/${props.playlist.id}/languages`))) || languages.value
+  languages.value = (await attempt(() => api.get(`${base}/languages`))) || languages.value
 }
 
+const loading = ref(false)
+let loadSeq = 0
+
 async function load() {
+  const seq = ++loadSeq
+  // The global search waits for a name or a filter: it reads every source.
+  if (everywhere && !filtered.value) {
+    items.value = []
+    total.value = 0
+    loading.value = false
+    return
+  }
+  loading.value = true
   const res = await attempt(() =>
-    api.get(`/api/playlists/${props.playlist.id}/entries?${filterParams({ limit: pageSize.value, offset: page.value * pageSize.value })}`),
+    api.get(`${entriesUrl}?${filterParams({ limit: pageSize.value, offset: page.value * pageSize.value })}`),
   )
+  if (seq !== loadSeq) return // a newer search is on its way
+  loading.value = false
   if (res) {
     items.value = res.items
     total.value = res.total
@@ -96,7 +117,7 @@ watch(q, () => {
   debounce = setTimeout(() => {
     page.value = 0
     load()
-  }, 250)
+  }, everywhere ? 500 : 250)
 })
 watch([group, verdict, lang, measures], () => {
   page.value = 0
@@ -129,15 +150,16 @@ function togglePage() {
 }
 
 async function selectAllResults() {
-  const ids = await attempt(() => api.get(`/api/playlists/${props.playlist.id}/entry-ids?${filterParams()}`))
+  const ids = await attempt(() => api.get(`${idsUrl}?${filterParams()}`))
   if (ids) for (const id of ids) selected.add(id)
 }
 
 // ------------------------------------------------------------- stream tests
 
 async function loadTest() {
+  if (everywhere) return // the tests of each playlist are followed in the footer
   try {
-    const res = await api.get(`/api/playlists/${props.playlist.id}/test`)
+    const res = await api.get(`${base}/test`)
     const wasRunning = job.value?.running
     const progressed = res.job && job.value && res.job.done !== job.value.done
     job.value = res.job
@@ -164,8 +186,8 @@ async function startTest(scope, entry = null) {
   } else if (scope === 'selection') {
     body.entry_ids = [...selected]
     count = selected.size
-  } else if (advanced.value) {
-    const ids = await attempt(() => api.get(`/api/playlists/${props.playlist.id}/entry-ids?${filterParams()}`))
+  } else if (advanced.value || everywhere) {
+    const ids = await attempt(() => api.get(`${idsUrl}?${filterParams()}`))
     if (!ids?.length) return
     body.entry_ids = ids
     count = ids.length
@@ -176,7 +198,14 @@ async function startTest(scope, entry = null) {
     count = total.value
   }
   if (count > 200 && !confirm(`Tester ${count.toLocaleString('fr-FR')} flux prendra environ ${estimate(count)} et ouvrira ${body.parallel} connexions simultanées chez votre fournisseur. Continuer ?`)) return
-  const started = await attempt(() => api.post(`/api/playlists/${props.playlist.id}/test`, body))
+  if (everywhere) {
+    const res = await attempt(() => api.post('/api/search/test', body))
+    if (!res) return
+    notify(`Test de ${res.streams.toLocaleString('fr-FR')} flux lancé sur ${res.playlists} source(s)`)
+    if (res.busy) notify(`${res.busy} flux laissés de côté : leur source est déjà en cours de test`, 'error')
+    return
+  }
+  const started = await attempt(() => api.post(`${base}/test`, body))
   if (started) {
     job.value = started
     notify(scope === 'entry' ? `Test de « ${entry.name} » lancé` : `Test de ${started.total.toLocaleString('fr-FR')} flux lancé`)
@@ -184,7 +213,7 @@ async function startTest(scope, entry = null) {
 }
 
 async function cancelTest() {
-  await attempt(() => api.del(`/api/playlists/${props.playlist.id}/test`))
+  await attempt(() => api.del(`${base}/test`))
   loadTest()
 }
 
@@ -271,7 +300,7 @@ async function importMatching() {
   const which = importOpts.min === 'fair' ? '« Bon » ou « Moyen »' : '« Bon »'
   const order = importOpts.sort ? '\nLes sources de ces chaînes seront classées de la meilleure à la moins bonne.' : ''
   if (!confirm(`Ajouter les flux jugés ${which} de cette playlist comme sources de leur chaîne correspondante ?${order}`)) return
-  const res = await attempt(() => api.post(`/api/playlists/${props.playlist.id}/add-matching`, { min_verdict: importOpts.min, sort: importOpts.sort, create: importOpts.create }))
+  const res = await attempt(() => api.post(`${base}/add-matching`, { min_verdict: importOpts.min, sort: importOpts.sort, create: importOpts.create }))
   if (!res) return
   notify(describeImport(res))
   reloadChannels()
@@ -283,17 +312,22 @@ onMounted(async () => {
   loadTest()
   poll = setInterval(loadTest, 2000)
   loadLanguages()
-  groups.value = (await attempt(() => api.get(`/api/playlists/${props.playlist.id}/groups`))) || []
+  if (!everywhere) groups.value = (await attempt(() => api.get(`${base}/groups`))) || []
   reloadChannels()
 })
+
+// Global search: the results are read again when a test shown in the footer ends.
+if (everywhere) {
+  watch(() => ui.activityEnded, () => load())
+}
 onBeforeUnmount(() => clearInterval(poll))
 </script>
 
 <template>
   <section>
     <div class="section-head">
-      <button class="btn" @click="emit('back')">← Playlists</button>
-      <h1>{{ playlist.name }} <span class="count">{{ total.toLocaleString('fr-FR') }}</span></h1>
+      <button v-if="!everywhere" class="btn" @click="emit('back')">← Playlists</button>
+      <h1>{{ everywhere ? 'Recherche dans toutes les sources' : playlist.name }} <span v-if="!everywhere || filtered" class="count">{{ loading ? '…' : total.toLocaleString('fr-FR') }}</span></h1>
       <span class="spacer"></span>
       <button v-if="filtered" class="btn" @click="resetFilters">Effacer les filtres</button>
     </div>
@@ -319,10 +353,11 @@ onBeforeUnmount(() => clearInterval(poll))
         <button v-if="selected.size" class="btn primary" @click="startTest('selection')">
           Tester la sélection ({{ selected.size }})
         </button>
-        <button class="btn" :class="{ primary: !selected.size }" :disabled="!total" @click="startTest('filter')">
+        <button v-if="!everywhere || (filtered && total <= MAX_GLOBAL_TEST)" class="btn" :class="{ primary: !selected.size }" :disabled="!total" @click="startTest('filter')">
           Tester les {{ total.toLocaleString('fr-FR') }} flux affichés
         </button>
-        <span class="muted small">≈ {{ estimate(selected.size || total) }}</span>
+        <span v-if="!everywhere || selected.size || (filtered && total <= MAX_GLOBAL_TEST)" class="muted small">≈ {{ estimate(selected.size || total) }}</span>
+        <span v-if="everywhere" class="muted small">Playlists M3U et boîtiers Stalker confondus ; chaque source est testée à son tour.</span>
         <span class="spacer"></span>
       </template>
       <div v-if="tested && !job?.running" class="summary import">
@@ -399,8 +434,8 @@ onBeforeUnmount(() => clearInterval(poll))
           <th></th>
           <th></th>
           <th>
-            <input v-model="q" type="search" placeholder="Rechercher un nom" aria-label="Filtrer par nom" />
-            <select v-model="group" aria-label="Filtrer par groupe">
+            <input v-model="q" type="search" :placeholder="everywhere ? 'Rechercher un flux : TF1, bein sport…' : 'Rechercher un nom'" aria-label="Filtrer par nom" />
+            <select v-if="!everywhere" v-model="group" aria-label="Filtrer par groupe">
               <option :value="ALL">Tous les groupes</option>
               <option v-for="g in groups" :key="g.group" :value="g.group">{{ g.group || '(sans groupe)' }} — {{ g.count }}</option>
             </select>
@@ -414,8 +449,8 @@ onBeforeUnmount(() => clearInterval(poll))
           <th>
             <select v-model="verdict" aria-label="Filtrer par résultat du test">
               <option value="">Tous</option>
-              <option v-for="(v, key) in VERDICTS" :key="key" :value="key">{{ v.label }} — {{ totals[key] || 0 }}</option>
-              <option value="untested">Non testés — {{ totals.untested || 0 }}</option>
+              <option v-for="(v, key) in VERDICTS" :key="key" :value="key">{{ v.label }}<template v-if="!everywhere"> — {{ totals[key] || 0 }}</template></option>
+              <option value="untested">Non testés<template v-if="!everywhere"> — {{ totals.untested || 0 }}</template></option>
             </select>
           </th>
           <th>
@@ -464,6 +499,7 @@ onBeforeUnmount(() => clearInterval(poll))
           <td class="logo"><img v-if="/^https?:\/\//.test(e.logo)" :key="e.logo" :src="e.logo" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.style.visibility = 'hidden'" /></td>
           <td :title="e.url">
             <strong>{{ e.name }}</strong>
+            <div v-if="everywhere" class="small"><span class="badge">{{ e.playlist_kind === 'stalker' ? 'Stalker' : 'M3U' }}</span> {{ e.playlist_name }}</div>
             <div class="muted small">{{ e.group }}</div>
           </td>
           <td>
@@ -529,7 +565,9 @@ onBeforeUnmount(() => clearInterval(poll))
         </tr>
       </tbody>
     </table>
-    <p v-if="!items.length" class="empty">Aucun flux ne correspond.</p>
+    <p v-if="loading && !items.length" class="empty">Recherche en cours…</p>
+    <p v-else-if="everywhere && !filtered" class="empty">Saisissez un nom de chaîne, ou choisissez un filtre, pour chercher dans toutes vos playlists M3U et tous vos boîtiers Stalker.</p>
+    <p v-else-if="!items.length" class="empty">Aucun flux ne correspond.</p>
 
     <div v-if="history" class="backdrop" @click.self="history = null">
       <div class="modal wide" role="dialog" aria-modal="true">

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"tvhub/internal/probe"
@@ -90,6 +91,56 @@ func (s *Server) handleGeneralTest(w http.ResponseWriter, r *http.Request) {
 			out.Playlists++
 			out.Streams += job.snapshot().Total
 		}
+	}
+	writeJSON(w, http.StatusAccepted, out)
+}
+
+// handleSearchTest tests streams picked in the global search: they may
+// belong to several playlists, each of which gets its own test run.
+func (s *Server) handleSearchTest(w http.ResponseWriter, r *http.Request) {
+	var req testRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if len(req.EntryIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("aucun flux à tester"))
+		return
+	}
+	entries, err := s.store.EntriesByID(req.EntryIDs)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	byPlaylist := map[int64][]int64{}
+	var order []int64
+	for _, e := range entries {
+		if byPlaylist[e.PlaylistID] == nil {
+			order = append(order, e.PlaylistID)
+		}
+		byPlaylist[e.PlaylistID] = append(byPlaylist[e.PlaylistID], e.ID)
+	}
+	out := struct {
+		Playlists int `json:"playlists"`
+		Streams   int `json:"streams"`
+		Busy      int `json:"busy"` // streams of playlists that are already being tested
+	}{}
+	for _, id := range order {
+		one := req
+		one.EntryIDs, one.Query, one.Group, one.Verdict, one.Known, one.OnlyUntested, one.AutoAdd = byPlaylist[id], "", nil, "", false, false, nil
+		if job, err := s.startTest(id, one); err == nil {
+			out.Playlists++
+			out.Streams += job.snapshot().Total
+		} else {
+			out.Busy += len(byPlaylist[id])
+		}
+	}
+	if out.Streams == 0 {
+		if out.Busy > 0 {
+			writeErr(w, http.StatusConflict, errors.New("un test est déjà en cours sur ces playlists"))
+		} else {
+			writeErr(w, http.StatusNotFound, errors.New("aucun flux à tester"))
+		}
+		return
 	}
 	writeJSON(w, http.StatusAccepted, out)
 }

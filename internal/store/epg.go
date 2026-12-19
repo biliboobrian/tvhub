@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS epg_programmes (
 );
 CREATE INDEX IF NOT EXISTS epg_programmes_idx ON epg_programmes(xmltv_id, start);
 CREATE INDEX IF NOT EXISTS epg_programmes_source ON epg_programmes(source_id);
+CREATE TABLE IF NOT EXISTS epg_images (
+	title_key  TEXT PRIMARY KEY,
+	url        TEXT NOT NULL DEFAULT '',
+	checked_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // For each guide channel id, the guide that provides its programmes: the
@@ -430,8 +435,10 @@ func (s *Store) EPGCoverage() (withGuide, total int, err error) {
 // first every channel, then every programme ending after `since`.
 // Channels are identified by their tvg_id, exactly as in the generated M3U.
 func (s *Store) EPGExport(since int64, channel func(id, name, logo string), programme func(id string, p EPGProgramme)) error {
-	const published = `SELECT tvg_id, MIN(name) AS name, MAX(logo) AS logo FROM channels
-		WHERE enabled = 1 AND tvg_id != '' GROUP BY tvg_id`
+	icons, err := s.EPGIcons()
+	if err != nil {
+		return err
+	}
 	rows, err := s.db.Query(`WITH pick AS (` + epgPick + `)
 		SELECT c.tvg_id, c.name, c.logo FROM (` + published + `) c JOIN pick ON pick.xmltv_id = c.tvg_id ORDER BY c.name`)
 	if err != nil {
@@ -465,9 +472,102 @@ func (s *Store) EPGExport(since int64, channel func(id, name, logo string), prog
 		if err := rows.Scan(&id, &p.Start, &p.Stop, &p.Title, &p.SubTitle, &p.Desc, &p.Category, &p.Icon, &p.Season, &p.Episode, &p.Year); err != nil {
 			return err
 		}
+		if p.Icon == "" {
+			p.Icon = icons[epg.TitleKey(p.Title)]
+		}
 		programme(id, p)
 	}
 	return rows.Err()
+}
+
+// The published channels that have a guide id, one row per id.
+const published = `SELECT tvg_id, MIN(name) AS name, MAX(logo) AS logo FROM channels
+	WHERE enabled = 1 AND tvg_id != '' GROUP BY tvg_id`
+
+// EPGIcons returns an image per programme title (see epg.TitleKey): the one
+// any guide gives to a programme of that title, else the one found on the web.
+func (s *Store) EPGIcons() (map[string]string, error) {
+	out := map[string]string{}
+	for _, q := range []string{
+		`SELECT title_key, url FROM epg_images WHERE url != ''`,
+		`SELECT title, MAX(icon) FROM epg_programmes WHERE icon != '' GROUP BY title`,
+	} {
+		rows, err := s.db.Query(q)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var title, icon string
+			if err := rows.Scan(&title, &icon); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if key := epg.TitleKey(title); key != "" {
+				out[key] = icon
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// EPGImagesChecked returns the title keys already looked up on the web since
+// the given time, found or not.
+func (s *Store) EPGImagesChecked(since int64) (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT title_key FROM epg_images WHERE url != '' OR checked_at > ?`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out[key] = true
+	}
+	return out, rows.Err()
+}
+
+// SaveEPGImage remembers the result of a web lookup; url is empty when
+// nothing was found.
+func (s *Store) SaveEPGImage(key, url string) error {
+	_, err := s.db.Exec(`INSERT INTO epg_images (title_key, url, checked_at) VALUES (?, ?, ?)
+		ON CONFLICT(title_key) DO UPDATE SET url = excluded.url, checked_at = excluded.checked_at`,
+		key, url, time.Now().Unix())
+	return err
+}
+
+type EPGTitle struct {
+	Title    string
+	Category string
+}
+
+// EPGWithoutIcon lists the titles of the published programmes ending after
+// `since` that their guide gives no image to, the most frequent first.
+func (s *Store) EPGWithoutIcon(since int64) ([]EPGTitle, error) {
+	rows, err := s.db.Query(`WITH pick AS (`+epgPick+`)
+		SELECT p.title, MAX(p.category)
+		FROM (`+published+`) c
+		JOIN pick ON pick.xmltv_id = c.tvg_id
+		JOIN epg_programmes p ON p.source_id = pick.sid AND p.xmltv_id = pick.xmltv_id
+		WHERE p.stop > ? AND p.icon = '' GROUP BY p.title ORDER BY COUNT(*) DESC, p.title`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EPGTitle
+	for rows.Next() {
+		var t EPGTitle
+		if err := rows.Scan(&t.Title, &t.Category); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 // ------------------------------------------------------------------- logos

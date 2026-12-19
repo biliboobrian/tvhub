@@ -44,6 +44,9 @@ type Server struct {
 
 	logos logoCatalog // public catalogue of channel logos
 
+	imgMu       sync.Mutex // one search of programme images at a time
+	imageSearch string     // catalogue asked for the images the guides lack
+
 	testMu sync.Mutex
 	tests  map[int64]*testJob // playlist id -> last test run
 }
@@ -51,10 +54,11 @@ type Server struct {
 func New(cfg config.Config, st *store.Store, mgr *stream.Manager, links *stalker.Resolver) *Server {
 	return &Server{
 		cfg: cfg, store: st, mgr: mgr, links: links,
-		http:    &http.Client{Timeout: 2 * time.Minute},
-		epgHTTP: &http.Client{},
-		epgKick: make(chan struct{}, 1),
-		tests:   map[int64]*testJob{},
+		http:        &http.Client{Timeout: 2 * time.Minute},
+		epgHTTP:     &http.Client{},
+		epgKick:     make(chan struct{}, 1),
+		imageSearch: imageSearchURL,
+		tests:       map[int64]*testJob{},
 	}
 }
 
@@ -90,6 +94,11 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/playlists/{id}/add-matching", s.handleAddMatching)
 	admin("GET /api/entries/{id}/tests", s.handleTestHistory)
 	admin("POST /api/channels/{id}/sources/sort", s.handleSortSources)
+
+	admin("GET /api/search", s.handleListEntries)
+	admin("GET /api/search/ids", s.handleEntryIDs)
+	admin("GET /api/search/languages", s.handleListLanguages)
+	admin("POST /api/search/test", s.handleSearchTest)
 
 	admin("GET /api/import", s.handleGeneralImport)
 	admin("POST /api/import/test", s.handleGeneralTest)
@@ -557,10 +566,19 @@ func (s *Server) RefreshDue(ctx context.Context) {
 
 // ---------------------------------------------------------------- entries
 
+// scopeID is the playlist a request is about, 0 for the routes that cover
+// every playlist and Stalker box (/api/search).
+func scopeID(r *http.Request) int64 {
+	if r.PathValue("id") == "" {
+		return 0
+	}
+	return pathID(r)
+}
+
 func entryFilter(r *http.Request) store.EntryFilter {
 	q := r.URL.Query()
 	return store.EntryFilter{
-		PlaylistID: pathID(r),
+		PlaylistID: scopeID(r),
 		Query:      strings.TrimSpace(q.Get("q")),
 		Group:      q.Get("group"),
 		HasGroup:   q.Has("group"),
@@ -598,11 +616,19 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 	}
 	type entryView struct {
 		store.Entry
-		Match *entryMatch `json:"match"`
+		Match        *entryMatch `json:"match"`
+		PlaylistName string      `json:"playlist_name"`
+		PlaylistKind string      `json:"playlist_kind"`
 	}
+	sources := map[int64]store.Playlist{}
 	views := make([]entryView, len(items))
 	for i, e := range items {
-		views[i] = entryView{Entry: e, Match: matcher.match(e, false)}
+		p, ok := sources[e.PlaylistID]
+		if !ok {
+			p, _ = s.store.GetPlaylist(e.PlaylistID)
+			sources[e.PlaylistID] = p
+		}
+		views[i] = entryView{Entry: e, Match: matcher.match(e, false), PlaylistName: p.Name, PlaylistKind: p.Kind}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": views, "total": total})
 }
@@ -626,7 +652,7 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListLanguages(w http.ResponseWriter, r *http.Request) {
-	ls, err := s.store.ListLanguages(pathID(r))
+	ls, err := s.store.ListLanguages(scopeID(r))
 	if err != nil {
 		fail(w, err)
 		return

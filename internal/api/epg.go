@@ -32,6 +32,7 @@ func (s *Server) Background(ctx context.Context) {
 	s.loadLogos(ctx)
 	s.syncLogos()
 	s.refreshGuides(ctx)
+	go s.findImages(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -50,6 +51,7 @@ func (s *Server) Background(ctx context.Context) {
 			}
 		}
 		s.refreshGuides(ctx)
+		go s.findImages(ctx)
 	}
 }
 

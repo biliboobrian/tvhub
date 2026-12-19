@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -81,25 +82,17 @@ func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) 
 	if req.Known {
 		f.Imported = "known"
 	}
+	var entries []store.Entry
+	var err error
 	if len(req.EntryIDs) > 0 {
-		f = store.EntryFilter{PlaylistID: playlistID}
-	}
-	entries, err := s.store.AllEntries(f)
-	if err != nil {
+		ids := slices.Clone(req.EntryIDs)
+		slices.Sort(ids)
+		if entries, err = s.store.EntriesByID(slices.Compact(ids)); err != nil {
+			return nil, err
+		}
+		entries = slices.DeleteFunc(entries, func(e store.Entry) bool { return e.PlaylistID != playlistID })
+	} else if entries, err = s.store.AllEntries(f); err != nil {
 		return nil, err
-	}
-	if len(req.EntryIDs) > 0 {
-		wanted := make(map[int64]bool, len(req.EntryIDs))
-		for _, id := range req.EntryIDs {
-			wanted[id] = true
-		}
-		kept := entries[:0]
-		for _, e := range entries {
-			if wanted[e.ID] {
-				kept = append(kept, e)
-			}
-		}
-		entries = kept
 	}
 	if len(entries) == 0 {
 		return nil, errors.New("aucun flux à tester")

@@ -366,7 +366,7 @@ func scanEntries(rows *sql.Rows) ([]Entry, error) {
 // selected too. The filters on measures only keep streams that were tested
 // and played.
 type EntryFilter struct {
-	PlaylistID int64
+	PlaylistID int64 // 0: every playlist and Stalker box
 	Query      string
 	Group      string
 	HasGroup   bool
@@ -431,6 +431,12 @@ const (
 // playlist, so that a page is found without sorting the whole playlist.
 // Narrow filters (a group, the channels that exist) have a better index.
 func (f EntryFilter) entries() string {
+	if f.PlaylistID == 0 {
+		if f.Query != "" && !f.HasLang && f.Imported != "known" {
+			return `entries e INDEXED BY entries_playlist_names`
+		}
+		return `entries e`
+	}
 	if f.HasGroup || f.HasLang || f.Imported == "known" {
 		return `entries e`
 	}
@@ -448,6 +454,9 @@ var codecAliases = map[string][]string{
 
 func (f EntryFilter) where() (string, []any) {
 	where, args := `e.playlist_id = ?`, []any{f.PlaylistID}
+	if f.PlaylistID == 0 {
+		where, args = `1`, nil
+	}
 	if f.Query != "" {
 		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Query)
 		where += ` AND e.name LIKE ? ESCAPE '\'`
@@ -663,14 +672,31 @@ func (s *Store) ListEntries(f EntryFilter, limit, offset int) ([]Entry, int, err
 	if err != nil {
 		return nil, 0, err
 	}
-	total, err := s.countEntries(f)
-	if err != nil {
-		return nil, 0, err
+	var total int
+	var ids []int64
+	if f.PlaylistID == 0 && f.Query != "" && f.Imported != "unknown" && limit >= 0 {
+		// A search through every playlist reads all the names: once, for
+		// both the count and the page.
+		all, err := s.entryIDs(f, -1, 0)
+		if err != nil {
+			return nil, 0, err
+		}
+		total = len(all)
+		ids = all[min(offset, total):min(offset+limit, total)]
+	} else {
+		if total, err = s.countEntries(f); err != nil {
+			return nil, 0, err
+		}
+		if ids, err = s.entryIDs(f, limit, offset); err != nil {
+			return nil, 0, err
+		}
 	}
-	ids, err := s.entryIDs(f, limit, offset)
-	if err != nil {
-		return nil, 0, err
-	}
+	items, err := s.EntriesByID(ids)
+	return items, total, err
+}
+
+// EntriesByID returns the entries of the given ids, with their test, in id order.
+func (s *Store) EntriesByID(ids []int64) ([]Entry, error) {
 	items := make([]Entry, 0, len(ids))
 	for start := 0; start < len(ids); start += 500 {
 		chunk := ids[start:min(start+500, len(ids))]
@@ -681,7 +707,7 @@ func (s *Store) ListEntries(f EntryFilter, limit, offset int) ([]Entry, int, err
 		rows, err := s.db.Query(`SELECT `+entryCols2+` FROM `+entriesWithTests+`
 			WHERE e.id IN (?`+strings.Repeat(`,?`, len(chunk)-1)+`) ORDER BY e.id`, args...)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		for rows.Next() {
 			var e Entry
@@ -689,7 +715,7 @@ func (s *Store) ListEntries(f EntryFilter, limit, offset int) ([]Entry, int, err
 			if err := rows.Scan(&e.ID, &e.PlaylistID, &e.Key, &e.Name, &e.URL, &e.TvgID, &e.Logo, &e.Group, &e.UserAgent, &e.Lang,
 				&result, &e.TestedAt, &e.Score); err != nil {
 				rows.Close()
-				return nil, 0, err
+				return nil, err
 			}
 			if result.Valid {
 				e.Test = json.RawMessage(result.String)
@@ -697,10 +723,10 @@ func (s *Store) ListEntries(f EntryFilter, limit, offset int) ([]Entry, int, err
 			items = append(items, e)
 		}
 		if err := rows.Close(); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 	}
-	return items, total, nil
+	return items, nil
 }
 
 // AllEntries returns every entry matching the filter.
@@ -744,7 +770,7 @@ func (s *Store) ListGroups(playlistID int64) ([]GroupCount, error) {
 // first; the empty language stands for the entries whose language is unknown.
 func (s *Store) ListLanguages(playlistID int64) ([]GroupCount, error) {
 	rows, err := s.db.Query(`SELECT lang, COUNT(*) FROM entries INDEXED BY entries_playlist_lang
-		WHERE playlist_id = ? GROUP BY 1 ORDER BY 2 DESC, 1`, playlistID)
+		WHERE playlist_id = ? OR ? = 0 GROUP BY 1 ORDER BY 2 DESC, 1`, playlistID, playlistID)
 	if err != nil {
 		return nil, err
 	}

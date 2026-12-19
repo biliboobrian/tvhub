@@ -6,12 +6,14 @@ import PlaylistsView from './components/PlaylistsView.vue'
 import StatusView from './components/StatusView.vue'
 import EpgView from './components/EpgView.vue'
 import ImportView from './components/ImportView.vue'
+import EntryBrowser from './components/EntryBrowser.vue'
 import PlayerModal from './components/PlayerModal.vue'
 
 const tabs = [
   { id: 'channels', label: 'Chaînes' },
   { id: 'playlists', label: 'Playlists M3U' },
   { id: 'stalker', label: 'Stalker' },
+  { id: 'search', label: 'Recherche' },
   { id: 'import', label: 'Import général' },
   { id: 'epg', label: 'Guide TV' },
   { id: 'status', label: 'Flux actifs' },
@@ -95,6 +97,7 @@ async function copyUrl() {
     <ChannelsView v-if="tab === 'channels'" @go-playlists="tab = 'playlists'" />
     <PlaylistsView v-else-if="tab === 'playlists'" key="m3u" kind="m3u" />
     <PlaylistsView v-else-if="tab === 'stalker'" key="stalker" kind="stalker" />
+    <EntryBrowser v-else-if="tab === 'search'" />
     <ImportView v-else-if="tab === 'import'" @go-channels="tab = 'channels'" />
     <EpgView v-else-if="tab === 'epg'" />
     <StatusView v-else />
