@@ -442,8 +442,9 @@ onBeforeUnmount(() => clearInterval(poll))
           </th>
           <th>
             <select v-model="lang" aria-label="Filtrer par langue">
-              <option :value="ALL">Toutes</option>
-              <option v-for="l in languages" :key="l.lang" :value="l.lang">{{ l.lang ? `${l.lang} · ${langLabel(l.lang)}` : 'Inconnue' }} — {{ l.count }}</option>
+              <option v-if="!ui.info.default_lang" :value="ALL">Toutes</option>
+              <option v-else :value="ALL">{{ ui.info.default_lang }} · {{ langLabel(ui.info.default_lang) }}</option>
+              <option v-for="l in ui.info.default_lang ? [] : languages" :key="l.lang" :value="l.lang">{{ l.lang ? `${l.lang} · ${langLabel(l.lang)}` : 'Inconnue' }} — {{ l.count }}</option>
             </select>
           </th>
           <th>

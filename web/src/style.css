@@ -51,7 +51,9 @@ p { margin: 6px 0; }
 }
 .topbar nav button:hover { color: var(--text); background: var(--panel-2); }
 .topbar nav button.active { color: var(--text); background: var(--panel-2); box-shadow: inset 0 -2px 0 var(--accent); }
-.output { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lang-setting { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.lang-setting label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.output { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .output label { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .output input { width: 300px; max-width: 40vw; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 
@@ -227,6 +229,7 @@ body:has(.activity) main { padding-bottom: 96px; }
 @media (max-width: 800px) {
   main { padding: 16px 12px; }
   .topbar { padding: 10px 12px; gap: 10px; }
+  .lang-setting { margin-left: 0; }
   .output { margin-left: 0; width: 100%; }
   .output input { flex: 1; max-width: none; }
   .table { display: block; overflow-x: auto; }

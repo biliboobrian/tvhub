@@ -150,12 +150,18 @@ func (s *Server) refreshGuide(ctx context.Context, src store.EPGSource) (err err
 	now := time.Now()
 	from, to := now.Add(-epgKeepPast).Unix(), now.Add(s.cfg.EPGDays).Unix()
 	var progs []epg.Programme
+	counts := map[string]int{}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	err = epg.Parse(tmp, epg.Handler{
 		Want: func(id string, start, stop int64) bool {
-			return stop > from && start < to && wanted[strings.ToLower(id)]
+			if stop <= from || start >= to {
+				return false
+			}
+			id = strings.ToLower(id)
+			counts[id]++
+			return wanted[id]
 		},
 		Programme: func(p epg.Programme) { progs = append(progs, p) },
 	})
@@ -164,6 +170,21 @@ func (s *Server) refreshGuide(ctx context.Context, src store.EPGSource) (err err
 	}
 	if err := s.store.ReplaceEPGProgrammes(src.ID, progs, wanted); err != nil {
 		return err
+	}
+	if err := s.store.SetEPGProgrammeCounts(src.ID, counts); err != nil {
+		return err
+	}
+	// Now that the empty guide channels are known, the channels tied to one
+	// move to a filled channel of the same name, whose guide is read next.
+	if moved, err := s.store.AutoMatchEPG(); err != nil {
+		return err
+	} else if moved > 0 {
+		matched += moved
+		s.syncLogos()
+		select {
+		case s.epgKick <- struct{}{}:
+		default:
+		}
 	}
 	log.Printf("guide %q: %d chaînes décrites, %d programmes gardés, %d chaîne(s) associée(s) par leur nom",
 		src.Name, len(chans), len(progs), matched)

@@ -74,6 +74,7 @@ func (s *Server) Handler() http.Handler {
 	// Management endpoints.
 	admin := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	admin("GET /api/info", s.handleInfo)
+	admin("PUT /api/settings", s.handleSettings)
 	admin("GET /api/status", s.handleStatus)
 	admin("GET /api/activity", s.handleActivity)
 	admin("DELETE /api/status/{key}", s.handleStopHub)
@@ -223,7 +224,24 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"playlist_url": s.baseURL(r) + "/playlist.m3u" + s.tokenQuery(),
 		"token_query":  s.tokenQuery(),
+		"default_lang": s.store.DefaultLang(),
 	})
+}
+
+// handleSettings changes the default language: once one is set, nothing
+// lists, tests or imports a stream announced in another language.
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		DefaultLang string `json:"default_lang"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if err := s.store.SetDefaultLang(in.DefaultLang); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"default_lang": s.store.DefaultLang()})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -795,7 +813,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
 		return
-	} else if errors.Is(err, store.ErrProfile) {
+	} else if errors.Is(err, store.ErrProfile) || errors.Is(err, store.ErrLanguage) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	} else if err != nil {

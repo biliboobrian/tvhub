@@ -111,6 +111,7 @@ func (s *Server) handleSearchTest(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	entries = s.store.Allowed(entries) // the default language leaves the others out
 	byPlaylist := map[int64][]int64{}
 	var order []int64
 	for _, e := range entries {

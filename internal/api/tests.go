@@ -91,6 +91,7 @@ func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) 
 			return nil, err
 		}
 		entries = slices.DeleteFunc(entries, func(e store.Entry) bool { return e.PlaylistID != playlistID })
+		entries = s.store.Allowed(entries)
 	} else if entries, err = s.store.AllEntries(f); err != nil {
 		return nil, err
 	}

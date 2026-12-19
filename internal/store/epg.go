@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS epg_channels (
 	norm      TEXT NOT NULL DEFAULT '',
 	icon      TEXT NOT NULL DEFAULT '',
 	loaded    INTEGER NOT NULL DEFAULT 0,
+	programmes INTEGER NOT NULL DEFAULT -1, -- programmes the guide has for it, -1 = not counted yet
 	PRIMARY KEY (source_id, xmltv_id)
 );
 CREATE INDEX IF NOT EXISTS epg_channels_id ON epg_channels(xmltv_id);
@@ -115,9 +116,10 @@ func (s *Store) EPGSourcesDue(maxAge time.Duration) ([]EPGSource, error) {
 	now := time.Now().Unix()
 	return scanEPGSources(s.db.Query(`SELECT `+epgSourceCols+` FROM epg_sources s
 		WHERE last_attempt = 0 OR ? - last_attempt >= ?
-		   OR ((last_error = '' OR ? - last_attempt >= 600) AND EXISTS (
+		   OR ((last_error = '' OR ? - last_attempt >= 600) AND (EXISTS (
 				SELECT 1 FROM epg_channels ec JOIN channels c ON ec.xmltv_id = c.tvg_id
-				WHERE ec.source_id = s.id AND ec.loaded = 0 AND c.tvg_id != ''))
+				WHERE ec.source_id = s.id AND ec.loaded = 0 AND c.tvg_id != '')
+			OR EXISTS (SELECT 1 FROM epg_channels ec WHERE ec.source_id = s.id AND ec.programmes < 0)))
 		ORDER BY id`, now, int64(maxAge.Seconds()), now))
 }
 
@@ -183,10 +185,28 @@ func (s *Store) ReplaceEPGChannels(sourceID int64, chans []epg.Channel) error {
 		return err
 	}
 	defer tx.Rollback()
+	// The programme counts of the previous read stay valid until the next one.
+	counts := map[string]int{}
+	rows, err := tx.Query(`SELECT LOWER(xmltv_id), programmes FROM epg_channels WHERE source_id = ?`, sourceID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			rows.Close()
+			return err
+		}
+		counts[id] = n
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM epg_channels WHERE source_id = ?`, sourceID); err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO epg_channels (source_id, xmltv_id, name, norm, icon) VALUES (?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO epg_channels (source_id, xmltv_id, name, norm, icon, programmes) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -205,7 +225,11 @@ func (s *Store) ReplaceEPGChannels(sourceID int64, chans []epg.Channel) error {
 				norms = append(norms, k)
 			}
 		}
-		if _, err := stmt.Exec(sourceID, c.ID, name, strings.Join(norms, "|"), c.Icon); err != nil {
+		count, ok := counts[strings.ToLower(c.ID)]
+		if !ok {
+			count = -1
+		}
+		if _, err := stmt.Exec(sourceID, c.ID, name, strings.Join(norms, "|"), c.Icon, count); err != nil {
 			return err
 		}
 	}
@@ -215,27 +239,66 @@ func (s *Store) ReplaceEPGChannels(sourceID int64, chans []epg.Channel) error {
 	return tx.Commit()
 }
 
-// AutoMatchEPG gives a guide id to the channels that have none (or one that
-// no guide knows), by comparing names. It returns how many were matched.
+// SetEPGProgrammeCounts records how many programmes a guide has for each of
+// its channels (ids lower-cased), whether tvhub keeps them or not.
+func (s *Store) SetEPGProgrammeCounts(sourceID int64, counts map[string]int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE epg_channels SET programmes = 0 WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`UPDATE epg_channels SET programmes = ? WHERE source_id = ? AND xmltv_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for id, n := range counts {
+		if _, err := stmt.Exec(n, sourceID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AutoMatchEPG gives a guide id, by comparing names, to the channels that
+// have none, one that no guide knows, or one for which no guide has any
+// programme while a guide channel of the same name has some. Many providers
+// declare channels in their guide without ever filling them. It returns how
+// many channels were matched.
 func (s *Store) AutoMatchEPG() (int, error) {
-	rows, err := s.db.Query(`SELECT xmltv_id, norm FROM epg_channels ORDER BY source_id, rowid`)
+	rows, err := s.db.Query(`SELECT xmltv_id, norm, programmes FROM epg_channels ORDER BY source_id, rowid`)
 	if err != nil {
 		return 0, err
 	}
 	known := map[string]bool{}
+	filled := map[string]bool{}  // lower-cased ids with programmes (or not counted yet)
 	norms := map[string]string{} // lower-cased id -> names of the guide channels that have it
 	byName := map[string]string{}
+	byNameFilled := map[string]string{}
 	for rows.Next() {
 		var id, norm string
-		if err := rows.Scan(&id, &norm); err != nil {
+		var count int
+		if err := rows.Scan(&id, &norm, &count); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		known[strings.ToLower(id)] = true
+		if count != 0 {
+			filled[strings.ToLower(id)] = true
+		}
 		norms[strings.ToLower(id)] += "|" + norm + "|"
 		for _, k := range strings.Split(norm, "|") {
-			if _, dup := byName[k]; k != "" && !dup {
+			if k == "" {
+				continue
+			}
+			if _, dup := byName[k]; !dup {
 				byName[k] = id
+			}
+			if _, dup := byNameFilled[k]; !dup && count > 0 {
+				byNameFilled[k] = id
 			}
 		}
 	}
@@ -263,10 +326,16 @@ func (s *Store) AutoMatchEPG() (int, error) {
 			// be another channel altogether in the guide. Such an id is only
 			// trusted when the names agree.
 			if strings.Trim(tvgID, "0123456789") != "" || strings.Contains(norms[k], "|"+epg.Normalize(name)+"|") {
+				if match, ok := byNameFilled[epg.Normalize(name)]; ok && !filled[k] && !strings.EqualFold(match, tvgID) {
+					updates[id] = match
+				}
 				continue
 			}
 		}
-		if match, ok := byName[epg.Normalize(name)]; ok {
+		key := epg.Normalize(name)
+		if match, ok := byNameFilled[key]; ok {
+			updates[id] = match
+		} else if match, ok := byName[key]; ok {
 			updates[id] = match
 		}
 	}

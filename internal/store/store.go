@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -173,7 +174,10 @@ CREATE TABLE IF NOT EXISTS sources (
 CREATE INDEX IF NOT EXISTS sources_channel ON sources(channel_id, priority);
 `
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db   *sql.DB
+	lang atomic.Pointer[string] // default language, see settings.go
+}
 
 func Open(path string) (*Store, error) {
 	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
@@ -184,7 +188,7 @@ func Open(path string) (*Store, error) {
 	// A single connection keeps SQLite locking trivial. Consequence: never run
 	// a query while a *sql.Rows from another one is still open.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + epgSchema + testSchema); err != nil {
+	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -193,6 +197,10 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db}
+	if err := s.loadSettings(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := fillNameKeys(s.db); err != nil {
 		return nil, err
 	}
@@ -381,6 +389,7 @@ type EntryFilter struct {
 	// name is the one of an existing channel, "unknown": it is not.
 	Imported string
 	known    []string // name keys of the channels, for "known" and "unknown"
+	forced   string   // default language: every other one is left out
 }
 
 // SQL over entriesWithTests.
@@ -437,7 +446,7 @@ func (f EntryFilter) entries() string {
 		}
 		return `entries e`
 	}
-	if f.HasGroup || f.HasLang || f.Imported == "known" {
+	if f.HasGroup || f.HasLang || f.forced != "" || f.Imported == "known" {
 		return `entries e`
 	}
 	if f.Query != "" { // a search reads the names in their index, not the table
@@ -479,6 +488,10 @@ func (f EntryFilter) where() (string, []any) {
 	if f.HasLang {
 		where += ` AND e.lang = ?`
 		args = append(args, f.Lang)
+	}
+	if f.forced != "" {
+		where += ` AND e.lang = ?`
+		args = append(args, f.forced)
 	}
 	switch f.Quality {
 	case "":
@@ -553,8 +566,10 @@ func (s *Store) KnownCounts() (map[int64]map[string]int, error) {
 	for i, k := range f.known {
 		args[i] = k
 	}
+	forced := s.DefaultLang()
+	args = append(args, forced, forced)
 	rows, err := s.db.Query(`SELECT e.playlist_id, COALESCE(t.verdict, ''), COUNT(*) FROM `+entriesWithTests+`
-		WHERE e.name_key IN (''`+strings.Repeat(`,?`, len(args))+`) GROUP BY 1, 2`, args...)
+		WHERE e.name_key IN (''`+strings.Repeat(`,?`, len(args)-2)+`) AND (e.lang = ? OR ? = '') GROUP BY 1, 2`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -643,8 +658,10 @@ func (s *Store) entryIDs(f EntryFilter, limit, offset int) ([]int64, error) {
 	return ids, rows.Err()
 }
 
-// withKnown loads what the filter needs to know about the channels.
+// withKnown loads what the filter needs to know about the channels, and
+// applies the default language.
 func (s *Store) withKnown(f EntryFilter) (EntryFilter, error) {
+	f.forced = s.DefaultLang()
 	if f.Imported != "known" && f.Imported != "unknown" {
 		return f, nil
 	}
@@ -750,7 +767,9 @@ type GroupCount struct {
 }
 
 func (s *Store) ListGroups(playlistID int64) ([]GroupCount, error) {
-	rows, err := s.db.Query(`SELECT grp, COUNT(*) FROM entries WHERE playlist_id = ? GROUP BY grp ORDER BY grp COLLATE NOCASE`, playlistID)
+	forced := s.DefaultLang()
+	rows, err := s.db.Query(`SELECT grp, COUNT(*) FROM entries WHERE playlist_id = ? AND (lang = ? OR ? = '')
+		GROUP BY grp ORDER BY grp COLLATE NOCASE`, playlistID, forced, forced)
 	if err != nil {
 		return nil, err
 	}
@@ -769,8 +788,9 @@ func (s *Store) ListGroups(playlistID int64) ([]GroupCount, error) {
 // ListLanguages counts the entries of a playlist by language, most common
 // first; the empty language stands for the entries whose language is unknown.
 func (s *Store) ListLanguages(playlistID int64) ([]GroupCount, error) {
+	forced := s.DefaultLang()
 	rows, err := s.db.Query(`SELECT lang, COUNT(*) FROM entries INDEXED BY entries_playlist_lang
-		WHERE playlist_id = ? OR ? = 0 GROUP BY 1 ORDER BY 2 DESC, 1`, playlistID, playlistID)
+		WHERE (playlist_id = ? OR ? = 0) AND (lang = ? OR ? = '') GROUP BY 1 ORDER BY 2 DESC, 1`, playlistID, playlistID, forced, forced)
 	if err != nil {
 		return nil, err
 	}
@@ -1041,6 +1061,11 @@ func (s *Store) ImportEntries(req ImportRequest) ([]int64, error) {
 	}
 	if len(entries) == 0 {
 		return nil, errors.New("les entrées sélectionnées n'existent plus (playlist rafraîchie ?)")
+	}
+	for _, e := range entries {
+		if !s.allowed(e.Lang) {
+			return nil, fmt.Errorf("%w : « %s » n'est pas en %s, seule langue qui peut être importée", ErrLanguage, e.Name, s.DefaultLang())
+		}
 	}
 
 	labels := map[int64]string{}

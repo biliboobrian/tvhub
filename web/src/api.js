@@ -21,7 +21,7 @@ export const api = {
 
 // Shared UI state: server info, toasts and the video player.
 export const ui = reactive({
-  info: { playlist_url: '', token_query: '' },
+  info: { playlist_url: '', token_query: '', default_lang: '' },
   toasts: [],
   player: null, // { title, url }
   activity: [], // background tasks running on the server

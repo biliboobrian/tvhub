@@ -8,6 +8,7 @@ import EpgView from './components/EpgView.vue'
 import ImportView from './components/ImportView.vue'
 import EntryBrowser from './components/EntryBrowser.vue'
 import PlayerModal from './components/PlayerModal.vue'
+import { LANGS } from './tests.js'
 
 const tabs = [
   { id: 'channels', label: 'Chaînes' },
@@ -68,6 +69,18 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => clearTimeout(activityTimer))
 
+/** Sets the default language: the server then leaves the other ones out everywhere. */
+async function setLang(event) {
+  const code = event.target.value
+  const res = await attempt(() => api.put('/api/settings', { default_lang: code }))
+  if (!res) {
+    event.target.value = ui.info.default_lang || ''
+    return
+  }
+  ui.info.default_lang = res.default_lang
+  notify(res.default_lang ? `Langue par défaut : ${LANGS[res.default_lang] || res.default_lang}. Seuls les flux de cette langue sont affichés, testés et importés.` : 'Plus de langue par défaut : toutes les langues sont affichées.')
+}
+
 async function copyUrl() {
   try {
     await navigator.clipboard.writeText(ui.info.playlist_url)
@@ -86,6 +99,14 @@ async function copyUrl() {
         {{ t.label }}
       </button>
     </nav>
+    <div class="lang-setting" title="Avec une langue par défaut, les listes, les recherches, les tests et les imports ne gardent que les flux de cette langue. Les flux de langue inconnue sont écartés aussi.">
+      <label for="default-lang">Langue par défaut</label>
+      <select id="default-lang" :value="ui.info.default_lang || ''" @change="setLang">
+        <option value="">Toutes les langues</option>
+        <option v-for="(label, code) in LANGS" :key="code" :value="code">{{ code }} · {{ label }}</option>
+        <option v-if="ui.info.default_lang && !LANGS[ui.info.default_lang]" :value="ui.info.default_lang">{{ ui.info.default_lang }}</option>
+      </select>
+    </div>
     <div class="output" v-if="ui.info.playlist_url">
       <label for="out-url">M3U à donner à vos lecteurs</label>
       <input id="out-url" readonly :value="ui.info.playlist_url" @focus="$event.target.select()" />
@@ -93,7 +114,7 @@ async function copyUrl() {
     </div>
   </header>
 
-  <main>
+  <main :key="ui.info.default_lang || ''">
     <ChannelsView v-if="tab === 'channels'" @go-playlists="tab = 'playlists'" />
     <PlaylistsView v-else-if="tab === 'playlists'" key="m3u" kind="m3u" />
     <PlaylistsView v-else-if="tab === 'stalker'" key="stalker" kind="stalker" />

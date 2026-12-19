@@ -80,6 +80,7 @@ func migrate(db *sql.DB) error {
 		`ALTER TABLE epg_programmes ADD COLUMN season INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE epg_programmes ADD COLUMN episode INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE epg_programmes ADD COLUMN year INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE epg_channels ADD COLUMN programmes INTEGER NOT NULL DEFAULT -1`,
 		// Without these, telling whether an entry is used by a channel, or
 		// belongs to one, reads a whole table for each entry.
 		`CREATE INDEX IF NOT EXISTS sources_entry ON sources(playlist_id, entry_key)`,
