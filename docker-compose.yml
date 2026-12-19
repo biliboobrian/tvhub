@@ -1,0 +1,20 @@
+services:
+  tvhub:
+    build: .
+    image: tvhub:latest
+    container_name: tvhub
+    restart: unless-stopped
+    ports:
+      - "${TVHUB_PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      TZ: Europe/Paris
+      # Adresse publique du serveur, telle que vos lecteurs la voient. Si elle
+      # est vide, elle est déduite de l'adresse utilisée pour télécharger le M3U.
+      # BASE_URL: http://192.168.1.10:8080
+      # Protège l'interface de gestion (identifiant : admin par défaut).
+      # ADMIN_USER: admin
+      # ADMIN_PASSWORD: change-moi
+      # Protège le M3U et les flux : ils exigeront ?token=...
+      # STREAM_TOKEN: un-secret

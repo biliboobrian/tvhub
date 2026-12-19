@@ -1,0 +1,294 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { api, attempt, notify, ui } from '../api.js'
+import EntryBrowser from './EntryBrowser.vue'
+
+const playlists = ref([])
+const loaded = ref(false)
+const browsing = ref(null)
+const busy = ref(null) // id being refreshed, or 'form'
+const progress = ref('') // "2 / 5" while several playlists are being added
+
+const form = reactive({ open: false, id: null, name: '', url: '', refresh_hours: 0, content: '', fileName: '', files: [], test: true, parallel: 3, seconds: 10, autoAdd: false, min: 'good', sort: true })
+
+async function load() {
+  const list = await attempt(() => api.get('/api/playlists'))
+  if (list) playlists.value = list
+  loaded.value = true
+}
+
+/** Background refresh: must not raise an error toast every few seconds. */
+async function reload() {
+  try {
+    playlists.value = await api.get('/api/playlists')
+  } catch {
+    /* transient: keep what is shown */
+  }
+}
+
+// Results come in while a test runs, and playlists refresh themselves on
+// the server: keep the list current.
+const timer = setInterval(() => {
+  if (!browsing.value && !form.open && (ui.activity.length || ++idleTicks % 6 === 0)) reload()
+}, 5000)
+let idleTicks = 0
+watch(() => ui.activityEnded, reload)
+onBeforeUnmount(() => clearInterval(timer))
+
+/** The test running or queued on a playlist, if any. */
+const jobOf = (p) => ui.activity.find((a) => a.kind === 'test' && a.playlist_id === p.id)?.job
+
+function openForm(p = null) {
+  Object.assign(form, {
+    open: true, id: p?.id ?? null, name: p?.name ?? '', url: p?.url ?? '',
+    refresh_hours: p?.refresh_hours ?? 0, content: '', fileName: '', files: [],
+  })
+}
+
+const baseName = (file) => file.name.replace(/\.(m3u8?|txt)$/i, '')
+
+async function pickFile(e) {
+  form.files = [...e.target.files]
+  const file = form.files[0]
+  form.content = file ? await file.text() : ''
+  form.fileName = file ? file.name : ''
+  if (form.files.length === 1 && !form.name) form.name = baseName(file)
+}
+
+/** The URLs typed in the form: one per line when adding. */
+const urls = computed(() => (form.id == null ? form.url.split(/\s+/).filter(Boolean) : [form.url].filter(Boolean)))
+/** How many playlists the form is about to create. */
+const count = computed(() => (form.id == null ? urls.value.length + form.files.length : 1))
+
+function nameFromUrl(u) {
+  try {
+    return new URL(u).hostname
+  } catch {
+    return u
+  }
+}
+
+async function submit() {
+  if (form.id != null) return save()
+  if (!count.value) {
+    notify('Indiquez au moins une URL ou choisissez un fichier M3U', 'error')
+    return
+  }
+  // One playlist per URL and per file. The name typed is used as is for a
+  // single playlist, as a prefix otherwise.
+  const items = [
+    ...urls.value.map((url) => ({ url, label: nameFromUrl(url) })),
+    ...form.files.map((file) => ({ file, label: baseName(file) })),
+  ]
+  const used = new Set(playlists.value.map((p) => p.name))
+  const unique = (name) => {
+    let n = name
+    for (let i = 2; used.has(n); i++) n = `${name} (${i})`
+    used.add(n)
+    return n
+  }
+  const test = form.test ? { parallel: Number(form.parallel) || 3, seconds: Number(form.seconds) || 10 } : null
+  if (test && form.autoAdd) test.auto_add = { min_verdict: form.min, sort: form.sort, create: true }
+
+  busy.value = 'form'
+  const done = []
+  const failed = []
+  for (const [i, it] of items.entries()) {
+    progress.value = `${i + 1} / ${items.length}`
+    const name = items.length === 1 ? form.name || it.label : unique(form.name ? `${form.name} – ${it.label}` : it.label)
+    try {
+      const body = { name, url: it.url || '', refresh_hours: it.url ? Number(form.refresh_hours) || 0 : 0, content: it.file ? await it.file.text() : '' }
+      if (test) body.test = test
+      done.push(await api.post('/api/playlists', body))
+    } catch (e) {
+      failed.push(`${name} : ${e.message}`)
+    }
+  }
+  busy.value = null
+  progress.value = ''
+  await load()
+  if (done.length) {
+    const streams = done.reduce((n, p) => n + p.entry_count, 0)
+    notify(done.length === 1 ? `Playlist importée : ${streams} flux` : `${done.length} playlists importées : ${streams.toLocaleString('fr-FR')} flux`)
+  }
+  for (const f of failed) notify(f, 'error')
+  if (!failed.length) form.open = false
+  else Object.assign(form, { url: '', files: [], content: '', fileName: '' }) // keep the form open on what failed
+  if (test && done.length === 1 && !failed.length) browsing.value = done[0] // show the test running
+}
+
+async function save() {
+  busy.value = 'form'
+  const body = { name: form.name, url: form.url, refresh_hours: Number(form.refresh_hours) || 0, content: form.content }
+  const p = await attempt(() => api.put(`/api/playlists/${form.id}`, body))
+  busy.value = null
+  if (!p) return
+  notify('Playlist enregistrée')
+  form.open = false
+  load()
+}
+
+async function refresh(p) {
+  busy.value = p.id
+  const updated = await attempt(() => api.post(`/api/playlists/${p.id}/refresh`))
+  busy.value = null
+  if (updated) notify(`« ${p.name} » rafraîchie : ${updated.entry_count} flux`)
+  load()
+}
+
+async function remove(p) {
+  if (!confirm(`Supprimer la playlist « ${p.name} » ?\nLes chaînes déjà créées gardent leurs sources.`)) return
+  const ok = await attempt(async () => {
+    await api.del(`/api/playlists/${p.id}`)
+    return true
+  })
+  if (ok) load()
+}
+
+const tested = (p) => p.tests && p.tests.good + p.tests.fair + p.tests.poor + p.tests.dead > 0
+/** Streams that answered at their last test. */
+const working = (p) => (p.tests ? p.tests.stable + p.tests.unstable : 0)
+function stableLevel(p) {
+  const ratio = p.tests.stable / working(p)
+  return ratio >= 0.9 ? 'ok' : ratio >= 0.6 ? 'warn' : 'bad'
+}
+
+const date = (ts) => (ts ? new Date(ts * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—')
+
+onMounted(load)
+</script>
+
+<template>
+  <EntryBrowser v-if="browsing" :playlist="browsing" @back="browsing = null; load()" />
+
+  <section v-else>
+    <div class="section-head">
+      <h1>Playlists M3U <span class="count" v-if="playlists.length">{{ playlists.length }}</span></h1>
+      <span class="muted">Les M3U de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.</span>
+      <span class="spacer"></span>
+      <button class="btn primary" @click="openForm()">Ajouter une playlist</button>
+    </div>
+
+    <p v-if="loaded && !playlists.length" class="empty">Aucune playlist. Ajoutez un M3U par URL ou depuis un fichier.</p>
+
+    <table v-if="playlists.length" class="table">
+      <thead>
+        <tr>
+          <th>Nom</th>
+          <th>Origine</th>
+          <th class="num">Flux</th>
+          <th title="Flux qui ne sont pas encore utilisés par une chaîne">Résultat des tests (flux restant à importer)</th>
+          <th>Stabilité</th>
+          <th>Dernière mise à jour</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="p in playlists" :key="p.id">
+          <td>
+            <strong>{{ p.name }}</strong>
+            <div v-if="jobOf(p)" class="small warn-text">
+              {{ jobOf(p).queued ? 'Test en attente' : `Test en cours : ${jobOf(p).done} / ${jobOf(p).total}` }}
+            </div>
+            <div v-if="p.last_error" class="error-text small">Échec du dernier rafraîchissement : {{ p.last_error }}</div>
+          </td>
+          <td class="ellipsis muted" :title="p.url">{{ p.url || 'Fichier importé' }}</td>
+          <td class="num">{{ p.entry_count.toLocaleString('fr-FR') }}</td>
+          <td>
+            <template v-if="tested(p)">
+              <span v-if="p.tests.good" class="badge ok">{{ p.tests.good }} bon{{ p.tests.good > 1 ? 's' : '' }}</span>
+              <span v-if="p.tests.fair" class="badge warn">{{ p.tests.fair }} moyen{{ p.tests.fair > 1 ? 's' : '' }}</span>
+              <span v-if="p.tests.poor" class="badge bad">{{ p.tests.poor }} mauvais</span>
+              <span v-if="p.tests.dead" class="badge bad">{{ p.tests.dead }} hors service</span>
+              <div class="muted small">
+                <template v-if="p.tests.untested">{{ p.tests.untested.toLocaleString('fr-FR') }} non testé{{ p.tests.untested > 1 ? 's' : '' }} · </template>dernier test : {{ date(p.tests.last_test) }}
+              </div>
+            </template>
+            <span v-else-if="p.tests && p.tests.untested" class="muted small">Aucun flux testé</span>
+            <div v-if="p.tests && p.tests.imported" class="muted small">
+              {{ p.tests.imported.toLocaleString('fr-FR') }} déjà importé{{ p.tests.imported > 1 ? 's' : '' }}<template v-if="!tested(p) && !p.tests.untested"> : il ne reste rien à importer</template>
+            </div>
+          </td>
+          <td>
+            <template v-if="working(p)">
+              <span class="badge" :class="stableLevel(p)" title="Part des flux qui répondent et sont restés stables pendant tout le test">{{ Math.round((p.tests.stable / working(p)) * 100) }} % stables</span>
+              <div class="muted small">
+                {{ p.tests.stable }} stable{{ p.tests.stable > 1 ? 's' : '' }}<template v-if="p.tests.unstable"> · {{ p.tests.unstable }} instable{{ p.tests.unstable > 1 ? 's' : '' }}</template>
+              </div>
+            </template>
+            <span v-else class="muted small">—</span>
+          </td>
+          <td>
+            {{ date(p.last_refresh) }}
+            <div v-if="p.refresh_hours" class="muted small">auto : toutes les {{ p.refresh_hours }} h</div>
+          </td>
+          <td class="actions">
+            <button class="btn primary" @click="browsing = p">Parcourir</button>
+            <button v-if="p.url" class="btn" :disabled="busy === p.id" @click="refresh(p)">
+              {{ busy === p.id ? 'Rafraîchissement…' : 'Rafraîchir' }}
+            </button>
+            <button class="btn" @click="openForm(p)">Modifier</button>
+            <button class="btn danger" @click="remove(p)">Supprimer</button>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div v-if="form.open" class="backdrop" @click.self="form.open = false">
+      <div class="modal" role="dialog" aria-modal="true">
+        <div class="modal-head">
+          <h2>{{ form.id == null ? 'Ajouter une playlist M3U' : 'Modifier la playlist' }}</h2>
+          <button class="btn ghost" @click="form.open = false">Fermer</button>
+        </div>
+        <form class="grid" @submit.prevent="submit">
+          <label class="span2">
+            {{ count > 1 ? 'Préfixe des noms (facultatif)' : 'Nom' }}
+            <input v-model.trim="form.name" :required="form.id != null" autofocus :placeholder="form.id == null ? 'Mon fournisseur (par défaut : nom du fichier ou du serveur)' : 'Mon fournisseur'" />
+          </label>
+          <label v-if="form.id != null" class="span2">URL du M3U <input v-model.trim="form.url" type="url" placeholder="http://…/get.php?…&type=m3u_plus" /></label>
+          <label v-else class="span2">
+            URL des M3U (une par ligne)
+            <textarea v-model="form.url" rows="3" placeholder="http://…/get.php?…&type=m3u_plus"></textarea>
+          </label>
+          <label class="span2">
+            {{ form.id == null ? '… et/ou fichiers M3U (plusieurs possibles)' : 'Remplacer le contenu par un fichier M3U' }}
+            <input type="file" :multiple="form.id == null" accept=".m3u,.m3u8,.txt,audio/x-mpegurl" @change="pickFile" />
+          </label>
+          <p v-if="count > 1" class="muted small span2">
+            {{ count }} playlists seront créées, une par URL et par fichier<template v-if="form.test"> ; elles seront testées l’une après l’autre</template>.
+          </p>
+          <label class="span2">
+            Rafraîchissement automatique (heures, 0 = manuel)
+            <input v-model="form.refresh_hours" type="number" min="0" :disabled="!urls.length" />
+          </label>
+          <template v-if="form.id == null">
+            <label class="check span2"><input v-model="form.test" type="checkbox" /> Tester les flux après l’import (débit réel, qualité, stabilité)</label>
+            <label v-if="form.test">Tests en parallèle <input v-model="form.parallel" type="number" min="1" max="16" /></label>
+            <label v-if="form.test">Durée par flux (secondes) <input v-model="form.seconds" type="number" min="4" max="120" /></label>
+            <template v-if="form.test">
+              <label class="check span2"><input v-model="form.autoAdd" type="checkbox" /> Puis importer automatiquement les flux dans les chaînes correspondantes</label>
+              <label v-if="form.autoAdd">Flux importés
+                <select v-model="form.min">
+                  <option value="good">« Bon » seulement</option>
+                  <option value="fair">« Bon » et « Moyen »</option>
+                </select>
+              </label>
+              <label v-if="form.autoAdd" class="check"><input v-model="form.sort" type="checkbox" /> Classer les sources par performance</label>
+            </template>
+            <p v-if="form.test" class="muted small span2">
+              Chaque test ouvre une connexion chez votre fournisseur : ne dépassez pas le nombre de connexions simultanées de votre abonnement, sinon des flux sains seront notés « Hors service ». Le test tourne en arrière-plan et peut être arrêté.
+            </p>
+          </template>
+          <p class="muted small span2">
+            Au rafraîchissement, les sources créées depuis cette playlist suivent automatiquement le changement d’URL de leur flux.
+          </p>
+          <div class="span2 right">
+            <button class="btn primary" :disabled="busy === 'form'">
+              {{ busy === 'form' ? `Chargement du M3U… ${progress}` : form.id == null ? (count > 1 ? `Importer ${count} playlists` : 'Importer') : 'Enregistrer' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>
+</template>

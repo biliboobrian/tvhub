@@ -1,0 +1,456 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+
+	"tvhub/internal/epg"
+)
+
+// Programme guide. A channel is tied to a guide by its tvg_id, which must be
+// the id of a channel of one of the guides (compared without case).
+//
+// Guides can describe tens of thousands of channels, so only the programmes
+// of the channels tvhub actually has are stored. epg_channels.loaded tells
+// whether a guide channel was part of that set the last time its guide was read.
+const epgSchema = `
+CREATE TABLE IF NOT EXISTS epg_sources (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	name            TEXT NOT NULL,
+	url             TEXT NOT NULL,
+	playlist_id     INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
+	last_refresh    INTEGER NOT NULL DEFAULT 0,
+	last_attempt    INTEGER NOT NULL DEFAULT 0,
+	last_error      TEXT NOT NULL DEFAULT '',
+	channel_count   INTEGER NOT NULL DEFAULT 0,
+	programme_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS epg_channels (
+	source_id INTEGER NOT NULL REFERENCES epg_sources(id) ON DELETE CASCADE,
+	xmltv_id  TEXT NOT NULL COLLATE NOCASE,
+	name      TEXT NOT NULL DEFAULT '',
+	norm      TEXT NOT NULL DEFAULT '',
+	icon      TEXT NOT NULL DEFAULT '',
+	loaded    INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (source_id, xmltv_id)
+);
+CREATE INDEX IF NOT EXISTS epg_channels_id ON epg_channels(xmltv_id);
+CREATE TABLE IF NOT EXISTS epg_programmes (
+	source_id INTEGER NOT NULL REFERENCES epg_sources(id) ON DELETE CASCADE,
+	xmltv_id  TEXT NOT NULL COLLATE NOCASE,
+	start     INTEGER NOT NULL,
+	stop      INTEGER NOT NULL,
+	title     TEXT NOT NULL,
+	subtitle  TEXT NOT NULL DEFAULT '',
+	descr     TEXT NOT NULL DEFAULT '',
+	category  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS epg_programmes_idx ON epg_programmes(xmltv_id, start);
+CREATE INDEX IF NOT EXISTS epg_programmes_source ON epg_programmes(source_id);
+`
+
+// For each guide channel id, the guide that provides its programmes: the
+// oldest one that has any.
+const epgPick = `SELECT xmltv_id, MIN(source_id) AS sid FROM epg_programmes GROUP BY xmltv_id`
+
+type EPGSource struct {
+	ID             int64  `json:"id"`
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	PlaylistID     int64  `json:"playlist_id"` // != 0: detected from this playlist
+	LastRefresh    int64  `json:"last_refresh"`
+	LastAttempt    int64  `json:"-"`
+	LastError      string `json:"last_error"`
+	ChannelCount   int    `json:"channel_count"`
+	ProgrammeCount int    `json:"programme_count"`
+}
+
+const epgSourceCols = `id, name, url, COALESCE(playlist_id, 0), last_refresh, last_attempt, last_error, channel_count, programme_count`
+
+func scanEPGSources(rows *sql.Rows, err error) ([]EPGSource, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EPGSource{}
+	for rows.Next() {
+		var s EPGSource
+		if err := rows.Scan(&s.ID, &s.Name, &s.URL, &s.PlaylistID, &s.LastRefresh, &s.LastAttempt, &s.LastError, &s.ChannelCount, &s.ProgrammeCount); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListEPGSources() ([]EPGSource, error) {
+	return scanEPGSources(s.db.Query(`SELECT ` + epgSourceCols + ` FROM epg_sources ORDER BY id`))
+}
+
+func (s *Store) GetEPGSource(id int64) (EPGSource, error) {
+	list, err := scanEPGSources(s.db.Query(`SELECT `+epgSourceCols+` FROM epg_sources WHERE id = ?`, id))
+	if err != nil {
+		return EPGSource{}, err
+	}
+	if len(list) == 0 {
+		return EPGSource{}, ErrNotFound
+	}
+	return list[0], nil
+}
+
+// EPGSourcesDue lists the guides to download now: never read, older than
+// maxAge, or describing a channel of ours whose programmes were not kept.
+func (s *Store) EPGSourcesDue(maxAge time.Duration) ([]EPGSource, error) {
+	now := time.Now().Unix()
+	return scanEPGSources(s.db.Query(`SELECT `+epgSourceCols+` FROM epg_sources s
+		WHERE last_attempt = 0 OR ? - last_attempt >= ?
+		   OR ((last_error = '' OR ? - last_attempt >= 600) AND EXISTS (
+				SELECT 1 FROM epg_channels ec JOIN channels c ON ec.xmltv_id = c.tvg_id
+				WHERE ec.source_id = s.id AND ec.loaded = 0 AND c.tvg_id != ''))
+		ORDER BY id`, now, int64(maxAge.Seconds()), now))
+}
+
+// AddEPGSource registers a guide. An already known URL is not added twice.
+func (s *Store) AddEPGSource(name, url string, playlistID int64) (EPGSource, bool, error) {
+	var id int64
+	err := s.db.QueryRow(`SELECT id FROM epg_sources WHERE url = ?`, url).Scan(&id)
+	if err == nil {
+		src, err := s.GetEPGSource(id)
+		return src, false, err
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return EPGSource{}, false, err
+	}
+	var pl any
+	if playlistID != 0 {
+		pl = playlistID
+	}
+	res, err := s.db.Exec(`INSERT INTO epg_sources (name, url, playlist_id) VALUES (?, ?, ?)`, name, url, pl)
+	if err != nil {
+		return EPGSource{}, false, err
+	}
+	id, _ = res.LastInsertId()
+	src, err := s.GetEPGSource(id)
+	return src, true, err
+}
+
+// SyncPlaylistEPG makes the guides detected from a playlist match urls.
+func (s *Store) SyncPlaylistEPG(playlistID int64, playlistName string, urls []string) error {
+	keep := map[string]bool{}
+	for _, u := range urls {
+		keep[u] = true
+		if _, _, err := s.AddEPGSource("Guide de « "+playlistName+" »", u, playlistID); err != nil {
+			return err
+		}
+	}
+	existing, err := s.ListEPGSources()
+	if err != nil {
+		return err
+	}
+	for _, src := range existing {
+		if src.PlaylistID == playlistID && !keep[src.URL] {
+			if err := s.DeleteEPGSource(src.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) DeleteEPGSource(id int64) error {
+	return affected(s.db.Exec(`DELETE FROM epg_sources WHERE id = ?`, id))
+}
+
+func (s *Store) SetEPGSourceError(id int64, msg string) error {
+	_, err := s.db.Exec(`UPDATE epg_sources SET last_error = ?, last_attempt = ? WHERE id = ?`, msg, time.Now().Unix(), id)
+	return err
+}
+
+// ReplaceEPGChannels stores the channels a guide declares.
+func (s *Store) ReplaceEPGChannels(sourceID int64, chans []epg.Channel) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM epg_channels WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO epg_channels (source_id, xmltv_id, name, norm, icon) VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, c := range chans {
+		name := c.ID
+		var norms []string
+		for i, n := range c.Names {
+			if n = strings.TrimSpace(n); n == "" {
+				continue
+			}
+			if i == 0 || name == c.ID {
+				name = n
+			}
+			if k := epg.Normalize(n); k != "" {
+				norms = append(norms, k)
+			}
+		}
+		if _, err := stmt.Exec(sourceID, c.ID, name, strings.Join(norms, "|"), c.Icon); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE epg_sources SET channel_count = (SELECT COUNT(*) FROM epg_channels WHERE source_id = ?) WHERE id = ?`, sourceID, sourceID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AutoMatchEPG gives a guide id to the channels that have none (or one that
+// no guide knows), by comparing names. It returns how many were matched.
+func (s *Store) AutoMatchEPG() (int, error) {
+	rows, err := s.db.Query(`SELECT xmltv_id, norm FROM epg_channels ORDER BY source_id, rowid`)
+	if err != nil {
+		return 0, err
+	}
+	known := map[string]bool{}
+	byName := map[string]string{}
+	for rows.Next() {
+		var id, norm string
+		if err := rows.Scan(&id, &norm); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		known[strings.ToLower(id)] = true
+		for _, k := range strings.Split(norm, "|") {
+			if _, dup := byName[k]; k != "" && !dup {
+				byName[k] = id
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(known) == 0 {
+		return 0, nil
+	}
+
+	rows, err = s.db.Query(`SELECT id, name, tvg_id FROM channels`)
+	if err != nil {
+		return 0, err
+	}
+	updates := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var name, tvgID string
+		if err := rows.Scan(&id, &name, &tvgID); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if tvgID != "" && known[strings.ToLower(tvgID)] {
+			continue
+		}
+		if match, ok := byName[epg.Normalize(name)]; ok {
+			updates[id] = match
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for id, tvgID := range updates {
+		if _, err := s.db.Exec(`UPDATE channels SET tvg_id = ? WHERE id = ?`, tvgID, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(updates), nil
+}
+
+// WantedEPGIDs returns the lower-cased guide ids our channels refer to.
+func (s *Store) WantedEPGIDs() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT LOWER(tvg_id) FROM channels WHERE tvg_id != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// ReplaceEPGProgrammes stores the programmes kept from a guide and marks the
+// read as successful. wanted is the set the programmes were filtered with.
+func (s *Store) ReplaceEPGProgrammes(sourceID int64, progs []epg.Programme, wanted map[string]bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM epg_programmes WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT INTO epg_programmes (source_id, xmltv_id, start, stop, title, subtitle, descr, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, p := range progs {
+		if _, err := stmt.Exec(sourceID, p.Channel, p.Start, p.Stop, p.Title, p.SubTitle, p.Desc, p.Category); err != nil {
+			return err
+		}
+	}
+
+	rows, err := tx.Query(`SELECT xmltv_id FROM epg_channels WHERE source_id = ?`, sourceID)
+	if err != nil {
+		return err
+	}
+	var loaded []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		if wanted[strings.ToLower(id)] {
+			loaded = append(loaded, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE epg_channels SET loaded = 0 WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	for _, id := range loaded {
+		if _, err := tx.Exec(`UPDATE epg_channels SET loaded = 1 WHERE source_id = ? AND xmltv_id = ?`, sourceID, id); err != nil {
+			return err
+		}
+	}
+
+	now := time.Now().Unix()
+	if _, err := tx.Exec(`UPDATE epg_sources SET programme_count = ?, last_refresh = ?, last_attempt = ?, last_error = '' WHERE id = ?`,
+		len(progs), now, now, sourceID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type EPGChannel struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// SearchEPGChannels finds guide channels by name or id, for manual matching.
+func (s *Store) SearchEPGChannels(q string, limit int) ([]EPGChannel, error) {
+	like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	rows, err := s.db.Query(`SELECT xmltv_id, MIN(name) FROM epg_channels
+		WHERE name LIKE ? ESCAPE '\' OR xmltv_id LIKE ? ESCAPE '\'
+		GROUP BY xmltv_id ORDER BY LENGTH(MIN(name)), xmltv_id LIMIT ?`, like, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EPGChannel{}
+	for rows.Next() {
+		var c EPGChannel
+		if err := rows.Scan(&c.ID, &c.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+type EPGProgramme struct {
+	Start    int64  `json:"start"`
+	Stop     int64  `json:"stop"`
+	Title    string `json:"title"`
+	SubTitle string `json:"subtitle,omitempty"`
+	Desc     string `json:"desc,omitempty"`
+	Category string `json:"category,omitempty"`
+}
+
+// NowNext returns, per channel id, the programme on air and the following one.
+func (s *Store) NowNext() (map[int64][]EPGProgramme, error) {
+	now := time.Now().Unix()
+	rows, err := s.db.Query(`WITH pick AS (`+epgPick+`)
+		SELECT c.id, p.start, p.stop, p.title, p.subtitle, p.descr, p.category
+		FROM channels c
+		JOIN pick ON pick.xmltv_id = c.tvg_id
+		JOIN epg_programmes p ON p.source_id = pick.sid AND p.xmltv_id = pick.xmltv_id
+		WHERE c.tvg_id != '' AND p.stop > ? AND p.start < ?
+		ORDER BY c.id, p.start`, now, now+12*3600)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]EPGProgramme{}
+	for rows.Next() {
+		var id int64
+		var p EPGProgramme
+		if err := rows.Scan(&id, &p.Start, &p.Stop, &p.Title, &p.SubTitle, &p.Desc, &p.Category); err != nil {
+			return nil, err
+		}
+		if len(out[id]) < 2 {
+			out[id] = append(out[id], p)
+		}
+	}
+	return out, rows.Err()
+}
+
+// EPGCoverage counts the channels that have programmes, and all channels.
+func (s *Store) EPGCoverage() (withGuide, total int, err error) {
+	err = s.db.QueryRow(`SELECT
+		(SELECT COUNT(*) FROM channels c WHERE c.tvg_id != '' AND EXISTS (SELECT 1 FROM epg_programmes p WHERE p.xmltv_id = c.tvg_id)),
+		(SELECT COUNT(*) FROM channels)`).Scan(&withGuide, &total)
+	return
+}
+
+// EPGExport feeds the guide of the published channels to the callbacks:
+// first every channel, then every programme ending after `since`.
+// Channels are identified by their tvg_id, exactly as in the generated M3U.
+func (s *Store) EPGExport(since int64, channel func(id, name, logo string), programme func(id string, p EPGProgramme)) error {
+	const published = `SELECT tvg_id, MIN(name) AS name, MAX(logo) AS logo FROM channels
+		WHERE enabled = 1 AND tvg_id != '' GROUP BY tvg_id`
+	rows, err := s.db.Query(`WITH pick AS (` + epgPick + `)
+		SELECT c.tvg_id, c.name, c.logo FROM (` + published + `) c JOIN pick ON pick.xmltv_id = c.tvg_id ORDER BY c.name`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id, name, logo string
+		if err := rows.Scan(&id, &name, &logo); err != nil {
+			rows.Close()
+			return err
+		}
+		channel(id, name, logo)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	rows, err = s.db.Query(`WITH pick AS (`+epgPick+`)
+		SELECT c.tvg_id, p.start, p.stop, p.title, p.subtitle, p.descr, p.category
+		FROM (`+published+`) c
+		JOIN pick ON pick.xmltv_id = c.tvg_id
+		JOIN epg_programmes p ON p.source_id = pick.sid AND p.xmltv_id = pick.xmltv_id
+		WHERE p.stop > ? ORDER BY c.tvg_id, p.start`, since)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var p EPGProgramme
+		if err := rows.Scan(&id, &p.Start, &p.Stop, &p.Title, &p.SubTitle, &p.Desc, &p.Category); err != nil {
+			return err
+		}
+		programme(id, p)
+	}
+	return rows.Err()
+}
