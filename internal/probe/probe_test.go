@@ -30,28 +30,47 @@ func TestRate(t *testing.T) {
 
 func TestProfileNaming(t *testing.T) {
 	names := map[string]string{
-		"TF1 FHD":          "TF1",
-		"FR: TF1 HD":       "FR: TF1",
-		"Canal+ 4K (HEVC)": "Canal+",
-		"M6 1080p H.265":   "M6",
-		"France 2":         "France 2",
-		"HD":               "HD", // nothing would be left
+		"TF1 FHD":               "TF1",
+		"FR: TF1 HD":            "TF1",
+		"|FR| TF1 ᴴᴰ ✔️":        "TF1",
+		"Canal+ 4K (HEVC)":      "Canal+",
+		"M6 1080p H.265":        "M6",
+		"France 2":              "France 2",
+		"UK | Sky News [50FPS]": "Sky News",
+		"Canal+ Sport FR HD":    "Canal+ Sport",
+		"B3in Sports 2":         "beIN Sports 2",
+		"AL JAZEERA":            "AL JAZEERA",
+		"HD":                    "HD", // nothing would be left
 	}
 	for in, want := range names {
 		if got := BaseName(in); got != want {
 			t.Errorf("BaseName(%q) = %q, want %q", in, got, want)
 		}
 	}
-	p, ok := ProfileOf(Result{OK: true, Height: 1080, VideoCodec: "h264"})
-	if !ok || p.Name("TF1") != "TF1 FHD" || p.String() != "FHD H264" {
-		t.Errorf("1080p h264: %+v %q", p, p.Name("TF1"))
+	p, ok := ProfileOf(Result{OK: true, Height: 1080, VideoCodec: "h264", FPS: 49.97, BitrateKbps: 6200, Languages: []string{"EN"}})
+	want := Profile{Quality: "FHD", Codec: "h264", FPS: 50, Bitrate: "4-8", Lang: "EN"}
+	if !ok || p != want || p.String() != "FHD H264 · 50 i/s · 4-8 Mb/s · EN" {
+		t.Errorf("1080p h264: %+v %q", p, p.String())
 	}
-	p, _ = ProfileOf(Result{OK: true, Height: 2160, VideoCodec: "h265"})
-	if p.Name("TF1") != "TF1 4K HEVC" {
-		t.Errorf("4k hevc: %q", p.Name("TF1"))
+	if fr := p.WithLang("FR"); fr.Lang != "FR" || p.WithLang("").Lang != "EN" {
+		t.Errorf("WithLang: %+v", fr)
 	}
-	p, _ = ProfileOf(Result{OK: true, AudioCodec: "aac"})
-	if p.Name("FIP") != "FIP" || !p.Locked() {
+	low := want
+	low.Bitrate, low.Lang = "2-4", "FR"
+	if !want.Playable(low) || want == low {
+		t.Error("bitrate and language separate channels but do not prevent playing")
+	}
+	hevc := want
+	hevc.Codec = "hevc"
+	if want.Playable(hevc) {
+		t.Error("another codec cannot be played on the channel")
+	}
+	p, _ = ProfileOf(Result{OK: true, Height: 2160, VideoCodec: "h265", FPS: 29.97, BitrateKbps: 22000})
+	if p != (Profile{Quality: "4K", Codec: "hevc", FPS: 30, Bitrate: "15+"}) {
+		t.Errorf("4k hevc: %+v", p)
+	}
+	p, _ = ProfileOf(Result{OK: true, AudioCodec: "aac", BitrateKbps: 128})
+	if p.Quality != "Audio" || !p.Locked() || p.FPS != 0 {
 		t.Errorf("radio: %+v", p)
 	}
 	if _, ok := ProfileOf(Result{}); ok {

@@ -278,3 +278,69 @@ func TestSlowClientIsDropped(t *testing.T) {
 		t.Fatal("slow client received nothing before being dropped")
 	}
 }
+
+// A single source stops sending, then cannot be reopened for a while: the
+// viewer stays attached and gets the stream back when the source returns.
+func TestReconnectsSingleSourceAfterOutage(t *testing.T) {
+	var opens atomic.Int32
+	m := NewManager(func(ctx context.Context, s Source) (io.ReadCloser, error) {
+		switch n := opens.Add(1); {
+		case n == 1:
+			f := live(ctx, 'A')
+			f.stallAt = 200 // no more packets, connection left open
+			return f, nil
+		case n <= 6:
+			return nil, errors.New("down")
+		}
+		return live(ctx, 'B'), nil
+	}, testOpts())
+	c, _ := m.Subscribe("ch:1", "one", []Source{{Label: "only"}}, "c")
+	defer c.Close()
+
+	frames := check(t, readFor(t, c, 2500*time.Millisecond))
+	var a, b int
+	for _, f := range frames {
+		switch f.tag {
+		case 'A':
+			a++
+		case 'B':
+			b++
+		}
+	}
+	if a < 150 || b < 100 {
+		t.Fatalf("frames before the outage: %d, after: %d (opens: %d)", a, b, opens.Load())
+	}
+	if st := m.Status(); len(st) != 1 || st[0].State != "streaming" {
+		t.Fatalf("status after the outage: %+v", st)
+	}
+}
+
+// The outage lasts longer than ReconnectTimeout: the hub ends.
+func TestGiveUpWhenSourceNeverComesBack(t *testing.T) {
+	var opens atomic.Int32
+	opts := testOpts()
+	opts.ReconnectTimeout = 300 * time.Millisecond
+	m := NewManager(func(ctx context.Context, s Source) (io.ReadCloser, error) {
+		if opens.Add(1) == 1 {
+			f := live(ctx, 'A')
+			f.endAt = 100
+			return f, nil
+		}
+		return nil, errors.New("down")
+	}, opts)
+	c, _ := m.Subscribe("ch:1", "one", []Source{{Label: "only"}}, "c")
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case _, ok := <-c.C():
+			if !ok {
+				if n := opens.Load(); n < 4 {
+					t.Fatalf("gave up after %d attempts only", n)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("hub never gave up")
+		}
+	}
+}

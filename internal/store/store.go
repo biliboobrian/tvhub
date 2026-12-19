@@ -11,20 +11,32 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"tvhub/internal/lang"
 	"tvhub/internal/m3u"
 	"tvhub/internal/probe"
 )
 
 var (
 	ErrNotFound = errors.New("introuvable")
-	// ErrProfile: a stream does not have the quality/codec a channel is locked to.
+	// ErrProfile: a stream does not have the profile a channel is locked to.
 	ErrProfile = errors.New("profil différent")
 )
 
+// Kinds of playlists.
+const (
+	KindM3U     = "m3u"
+	KindStalker = "stalker" // a Stalker portal: URL is the portal, MAC the box it is opened as
+)
+
 type Playlist struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	URL          string `json:"url"`
+	ID   int64  `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	MAC  string `json:"mac"`
+	// OnlyKnown: only the streams of channels that already exist are kept
+	// when the playlist is loaded or refreshed.
+	OnlyKnown    bool   `json:"only_known"`
 	RefreshHours int    `json:"refresh_hours"`
 	LastRefresh  int64  `json:"last_refresh"`
 	LastAttempt  int64  `json:"-"`
@@ -44,6 +56,9 @@ type Entry struct {
 	Logo       string `json:"logo"`
 	Group      string `json:"group"`
 	UserAgent  string `json:"user_agent"`
+	// Language announced by the name or the group, else the one of the
+	// first audio track seen by the last test ("FR", "EN"…); "" if unknown.
+	Lang string `json:"lang"`
 
 	// Last stream test, if the entry was tested since its URL last changed.
 	Test     json.RawMessage `json:"test"`
@@ -52,22 +67,41 @@ type Entry struct {
 }
 
 type Channel struct {
-	ID      int64    `json:"id"`
-	Name    string   `json:"name"`
-	Number  int      `json:"number"`
-	Logo    string   `json:"logo"`
-	Group   string   `json:"group"`
-	TvgID   string   `json:"tvg_id"`
-	Enabled bool     `json:"enabled"`
-	Sources []Source `json:"sources"`
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	// Number is worked out, never stored: see numberChannels. 0 for a
+	// channel that is not published.
+	Number int `json:"number"`
+	// Position is the rank of the channel's name among the channel names.
+	Position int      `json:"position"`
+	pos      int      // stored sort key of the name
+	Logo     string   `json:"logo"`
+	Group    string   `json:"group"`
+	TvgID    string   `json:"tvg_id"`
+	Enabled  bool     `json:"enabled"`
+	Sources  []Source `json:"sources"`
+	// LogoManual: the logo was typed by hand, and is not replaced by the
+	// one of the programme guide (see SyncLogos).
+	LogoManual bool `json:"logo_manual"`
 
 	// Profile the channel is locked to; empty until one of its sources has
-	// been tested. Sources of another profile are never played.
+	// been tested. The name of a channel is bare ("TF1"): what tells two
+	// channels of the same name apart is their profile, and a stream only
+	// joins the channel that has exactly its profile.
 	Quality string `json:"quality"`
 	Codec   string `json:"codec"`
+	FPS     int    `json:"fps"`
+	Bitrate string `json:"bitrate"` // class, in Mb/s: "4-8"
+	Lang    string `json:"lang"`
 }
 
-func (c Channel) Profile() probe.Profile { return probe.Profile{Quality: c.Quality, Codec: c.Codec} }
+func (c Channel) Profile() probe.Profile {
+	return probe.Profile{Quality: c.Quality, Codec: c.Codec, FPS: c.FPS, Bitrate: c.Bitrate, Lang: c.Lang}
+}
+
+func (c *Channel) SetProfile(p probe.Profile) {
+	c.Quality, c.Codec, c.FPS, c.Bitrate, c.Lang = p.Quality, p.Codec, p.FPS, p.Bitrate, p.Lang
+}
 
 type Source struct {
 	ID         int64  `json:"id"`
@@ -79,6 +113,7 @@ type Source struct {
 	Enabled    bool   `json:"enabled"`
 	PlaylistID int64  `json:"playlist_id"` // 0 = added by hand
 	EntryKey   string `json:"-"`
+	Lang       string `json:"lang"` // language the stream was announced in, "" if unknown
 
 	// Last test of this source's stream, kept with the source so that it
 	// outlives the playlist it came from.
@@ -86,8 +121,9 @@ type Source struct {
 	TestedAt int64           `json:"tested_at"`
 	Score    int             `json:"-"` // -1 = never tested
 
-	Profile  string `json:"profile"`  // measured quality and codec, "" if unknown
-	Mismatch bool   `json:"mismatch"` // differs from the channel's profile: not played
+	Profile  string `json:"profile"`  // measured profile, "" if unknown
+	Mismatch bool   `json:"mismatch"` // another quality, codec or frame rate than the channel: not played
+	Differs  bool   `json:"differs"`  // not exactly the profile of the channel (bitrate or language included)
 }
 
 const schema = `
@@ -157,6 +193,16 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db}
+	if err := fillNameKeys(s.db); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(adoptTestLanguages); err != nil {
+		return nil, err
+	}
+	if err := s.harmonize(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if chans, err := s.ListChannels(); err == nil { // lock channels tested by an older version
 		ids := make([]int64, len(chans))
 		for i, c := range chans {
@@ -171,11 +217,11 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // ---------------------------------------------------------------- playlists
 
-const playlistCols = `id, name, url, refresh_hours, last_refresh, last_attempt, last_error, entry_count`
+const playlistCols = `id, kind, name, url, mac, only_known, refresh_hours, last_refresh, last_attempt, last_error, entry_count`
 
 func scanPlaylist(sc interface{ Scan(...any) error }) (Playlist, error) {
 	var p Playlist
-	err := sc.Scan(&p.ID, &p.Name, &p.URL, &p.RefreshHours, &p.LastRefresh, &p.LastAttempt, &p.LastError, &p.EntryCount)
+	err := sc.Scan(&p.ID, &p.Kind, &p.Name, &p.URL, &p.MAC, &p.OnlyKnown, &p.RefreshHours, &p.LastRefresh, &p.LastAttempt, &p.LastError, &p.EntryCount)
 	return p, err
 }
 
@@ -204,8 +250,13 @@ func (s *Store) GetPlaylist(id int64) (Playlist, error) {
 	return p, err
 }
 
-func (s *Store) CreatePlaylist(name, url string, refreshHours int) (Playlist, error) {
-	res, err := s.db.Exec(`INSERT INTO playlists (name, url, refresh_hours) VALUES (?, ?, ?)`, name, url, refreshHours)
+// CreatePlaylist stores a new, empty playlist. An empty Kind means M3U.
+func (s *Store) CreatePlaylist(p Playlist) (Playlist, error) {
+	if p.Kind == "" {
+		p.Kind = KindM3U
+	}
+	res, err := s.db.Exec(`INSERT INTO playlists (kind, name, url, mac, only_known, refresh_hours) VALUES (?, ?, ?, ?, ?, ?)`,
+		p.Kind, p.Name, p.URL, p.MAC, p.OnlyKnown, p.RefreshHours)
 	if err != nil {
 		return Playlist{}, err
 	}
@@ -213,8 +264,10 @@ func (s *Store) CreatePlaylist(name, url string, refreshHours int) (Playlist, er
 	return s.GetPlaylist(id)
 }
 
-func (s *Store) UpdatePlaylist(id int64, name, url string, refreshHours int) error {
-	return affected(s.db.Exec(`UPDATE playlists SET name = ?, url = ?, refresh_hours = ? WHERE id = ?`, name, url, refreshHours, id))
+// UpdatePlaylist saves the editable fields; the kind of a playlist never changes.
+func (s *Store) UpdatePlaylist(p Playlist) error {
+	return affected(s.db.Exec(`UPDATE playlists SET name = ?, url = ?, mac = ?, only_known = ?, refresh_hours = ? WHERE id = ?`,
+		p.Name, p.URL, p.MAC, p.OnlyKnown, p.RefreshHours, p.ID))
 }
 
 func (s *Store) DeletePlaylist(id int64) error {
@@ -239,17 +292,20 @@ func (s *Store) ReplaceEntries(playlistID int64, entries []m3u.Entry) (changed [
 	if _, err := tx.Exec(`DELETE FROM entries WHERE playlist_id = ?`, playlistID); err != nil {
 		return nil, err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO entries (playlist_id, key, name, url, tvg_id, logo, grp, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO entries (playlist_id, key, name, url, tvg_id, logo, grp, user_agent, lang, name_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.Close()
 	for _, e := range entries {
-		if _, err := stmt.Exec(playlistID, e.Key, e.Name, e.URL, e.TvgID, e.Logo, e.Group, e.UserAgent); err != nil {
+		if _, err := stmt.Exec(playlistID, e.Key, e.Name, e.URL, e.TvgID, e.Logo, e.Group, e.UserAgent, lang.Guess(e.Name, e.Group), NameKey(e.Name)); err != nil {
 			return nil, err
 		}
 	}
 
+	if _, err := tx.Exec(adoptTestLanguages); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`DELETE FROM entry_tests WHERE playlist_id = ? AND key NOT IN (SELECT key FROM entries WHERE playlist_id = ?)`, playlistID, playlistID); err != nil {
 		return nil, err
 	}
@@ -290,14 +346,14 @@ func (s *Store) ReplaceEntries(playlistID int64, entries []m3u.Entry) (changed [
 
 // ------------------------------------------------------------------ entries
 
-const entryCols = `id, playlist_id, key, name, url, tvg_id, logo, grp, user_agent`
+const entryCols = `id, playlist_id, key, name, url, tvg_id, logo, grp, user_agent, lang`
 
 func scanEntries(rows *sql.Rows) ([]Entry, error) {
 	defer rows.Close()
 	out := []Entry{}
 	for rows.Next() {
 		var e Entry
-		if err := rows.Scan(&e.ID, &e.PlaylistID, &e.Key, &e.Name, &e.URL, &e.TvgID, &e.Logo, &e.Group, &e.UserAgent); err != nil {
+		if err := rows.Scan(&e.ID, &e.PlaylistID, &e.Key, &e.Name, &e.URL, &e.TvgID, &e.Logo, &e.Group, &e.UserAgent, &e.Lang); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -305,14 +361,89 @@ func scanEntries(rows *sql.Rows) ([]Entry, error) {
 	return out, rows.Err()
 }
 
-// EntryFilter selects entries of one playlist. Group is only applied when
-// HasGroup is set, so that the empty group can be selected too.
+// EntryFilter selects entries of one playlist. Group and Lang are only
+// applied when HasGroup / HasLang is set, so that the empty value can be
+// selected too. The filters on measures only keep streams that were tested
+// and played.
 type EntryFilter struct {
 	PlaylistID int64
 	Query      string
 	Group      string
 	HasGroup   bool
+	Lang       string
+	HasLang    bool
 	Verdict    string // a probe verdict, or "untested"
+	Quality    string // "SD", "HD", "FHD", "QHD", "4K" or "Audio"
+	Codec      string // video codec: "h264", "hevc", "mpeg2"…
+	Bitrate    string // bitrate level: "ok", "low" or "very_low"
+	Stability  string // "stable" or "unstable"
+	// Imported: "yes": used by a channel, "no": not yet, "known": its
+	// name is the one of an existing channel, "unknown": it is not.
+	Imported string
+	known    []string // name keys of the channels, for "known" and "unknown"
+}
+
+// SQL over entriesWithTests.
+const (
+	langExpr   = `e.lang` // from the name, else from the test: see adoptTestLanguages
+	playedExpr = `COALESCE(json_extract(t.result, '$.ok'), 0) = 1`
+	heightExpr = `COALESCE(json_extract(t.result, '$.height'), 0)`
+	usedExpr   = `EXISTS (SELECT 1 FROM sources s WHERE s.playlist_id = e.playlist_id AND s.entry_key = e.key)`
+)
+
+// adoptTestLanguages gives the entries whose name tells no language the
+// one their test saw, so that the language is a plain, indexed column.
+const adoptTestLanguages = `UPDATE entries SET lang = COALESCE((SELECT json_extract(t.result, '$.languages[0]') FROM entry_tests t
+		WHERE t.playlist_id = entries.playlist_id AND t.key = entries.key AND t.url = entries.url), '')
+	WHERE lang = '' AND (playlist_id, key) IN (SELECT playlist_id, key FROM entry_tests)`
+
+// What a filter asks of the test of an entry. Playlists hold hundreds of
+// thousands of entries and only a few thousand tests, so the queries are
+// built to never join the two unless they must:
+//   - testAny: nothing asked, the tests are only read for the entries shown;
+//   - testNone: only untested entries, counted as "all minus the tested";
+//   - testOnly: a test is required, the query starts from the tests.
+const (
+	testAny = iota
+	testNone
+	testOnly
+)
+
+func (f EntryFilter) testMode() int {
+	switch {
+	case f.Quality != "" || f.Codec != "" || f.Bitrate != "" || f.Stability != "" || (f.Verdict != "" && f.Verdict != "untested"):
+		return testOnly
+	case f.Verdict == "untested":
+		return testNone
+	}
+	return testAny
+}
+
+const (
+	testJoin = ` ON t.playlist_id = e.playlist_id AND t.key = e.key AND t.url = e.url`
+	// testedEntries starts from the tests (CROSS JOIN fixes the order).
+	testedEntries = `entry_tests t CROSS JOIN entries e` + testJoin
+	entryCols2    = `e.id, e.playlist_id, e.key, e.name, e.url, e.tvg_id, e.logo, e.grp, e.user_agent, ` + langExpr + `,
+		t.result, COALESCE(t.tested_at, 0), COALESCE(t.score, 0)`
+)
+
+// entries is the entries table read in id order through the index of the
+// playlist, so that a page is found without sorting the whole playlist.
+// Narrow filters (a group, the channels that exist) have a better index.
+func (f EntryFilter) entries() string {
+	if f.HasGroup || f.HasLang || f.Imported == "known" {
+		return `entries e`
+	}
+	if f.Query != "" { // a search reads the names in their index, not the table
+		return `entries e INDEXED BY entries_playlist_names`
+	}
+	return `entries e INDEXED BY entries_playlist`
+}
+
+var codecAliases = map[string][]string{
+	"h264":  {"h264", "avc", "avc1"},
+	"hevc":  {"hevc", "h265"},
+	"mpeg2": {"mpeg2", "mpeg2video"},
 }
 
 func (f EntryFilter) where() (string, []any) {
@@ -328,55 +459,166 @@ func (f EntryFilter) where() (string, []any) {
 	}
 	switch f.Verdict {
 	case "":
-	case "untested":
-		where += ` AND t.key IS NULL`
+	case "untested": // see testMode: said by the query around this filter
+		if f.testMode() == testOnly {
+			where += ` AND 0` // untested, and measured: nothing
+		}
 	default:
 		where += ` AND t.verdict = ?`
 		args = append(args, f.Verdict)
 	}
+	if f.HasLang {
+		where += ` AND e.lang = ?`
+		args = append(args, f.Lang)
+	}
+	switch f.Quality {
+	case "":
+	case "Audio":
+		where += ` AND ` + playedExpr + ` AND ` + heightExpr + ` = 0`
+	default:
+		lo, hi := 1, 1<<30
+		switch f.Quality {
+		case "SD":
+			hi = 700
+		case "HD":
+			lo, hi = 700, 1000
+		case "FHD":
+			lo, hi = 1000, 1400
+		case "QHD":
+			lo, hi = 1400, 2000
+		case "4K":
+			lo = 2000
+		default:
+			lo, hi = 0, 0 // unknown quality: nothing matches
+		}
+		where += ` AND ` + playedExpr + ` AND ` + heightExpr + ` >= ? AND ` + heightExpr + ` < ?`
+		args = append(args, lo, hi)
+	}
+	if f.Codec != "" {
+		names := codecAliases[f.Codec]
+		if names == nil {
+			names = []string{f.Codec}
+		}
+		where += ` AND ` + playedExpr + ` AND LOWER(COALESCE(json_extract(t.result, '$.video_codec'), '')) IN (?` + strings.Repeat(`,?`, len(names)-1) + `)`
+		for _, n := range names {
+			args = append(args, n)
+		}
+	}
+	if f.Bitrate != "" {
+		where += ` AND ` + playedExpr + ` AND json_extract(t.result, '$.bitrate_level') = ?`
+		args = append(args, f.Bitrate)
+	}
+	switch f.Stability {
+	case "stable":
+		where += ` AND ` + playedExpr + ` AND json_extract(t.result, '$.stable') = 1`
+	case "unstable":
+		where += ` AND ` + playedExpr + ` AND json_extract(t.result, '$.stable') = 0`
+	}
+	switch f.Imported {
+	case "yes":
+		where += ` AND ` + usedExpr
+	case "no":
+		where += ` AND NOT ` + usedExpr
+	case "known", "unknown":
+		if f.Imported == "unknown" {
+			where += ` AND NOT`
+		} else {
+			where += ` AND`
+		}
+		where += ` e.name_key IN (''` + strings.Repeat(`,?`, len(f.known)) + `)`
+		for _, k := range f.known {
+			args = append(args, k)
+		}
+	}
 	return where, args
 }
 
-func (s *Store) ListEntries(f EntryFilter, limit, offset int) ([]Entry, int, error) {
-	where, args := f.where()
-	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+entriesWithTests+` WHERE `+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	rows, err := s.db.Query(`SELECT e.id, e.playlist_id, e.key, e.name, e.url, e.tvg_id, e.logo, e.grp, e.user_agent,
-		t.result, COALESCE(t.tested_at, 0), COALESCE(t.score, 0)
-		FROM `+entriesWithTests+` WHERE `+where+` ORDER BY e.id LIMIT ? OFFSET ?`,
-		append(args, limit, offset)...)
+// KnownCounts counts, for each playlist and each verdict ("" for the streams
+// never tested), the entries named like an existing channel.
+func (s *Store) KnownCounts() (map[int64]map[string]int, error) {
+	f, err := s.withKnown(EntryFilter{Imported: "known"})
 	if err != nil {
-		return nil, 0, err
+		return nil, err
+	}
+	args := make([]any, len(f.known))
+	for i, k := range f.known {
+		args[i] = k
+	}
+	rows, err := s.db.Query(`SELECT e.playlist_id, COALESCE(t.verdict, ''), COUNT(*) FROM `+entriesWithTests+`
+		WHERE e.name_key IN (''`+strings.Repeat(`,?`, len(args))+`) GROUP BY 1, 2`, args...)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
-	items := []Entry{}
+	out := map[int64]map[string]int{}
 	for rows.Next() {
-		var e Entry
-		var result sql.NullString
-		if err := rows.Scan(&e.ID, &e.PlaylistID, &e.Key, &e.Name, &e.URL, &e.TvgID, &e.Logo, &e.Group, &e.UserAgent,
-			&result, &e.TestedAt, &e.Score); err != nil {
-			return nil, 0, err
+		var id int64
+		var verdict string
+		var n int
+		if err := rows.Scan(&id, &verdict, &n); err != nil {
+			return nil, err
 		}
-		if result.Valid {
-			e.Test = json.RawMessage(result.String)
+		if out[id] == nil {
+			out[id] = map[string]int{}
 		}
-		items = append(items, e)
+		out[id][verdict] = n
 	}
-	return items, total, rows.Err()
+	return out, rows.Err()
 }
 
-// AllEntries returns every entry matching the filter.
-func (s *Store) AllEntries(f EntryFilter) ([]Entry, error) {
-	items, _, err := s.ListEntries(f, -1, 0)
-	return items, err
+// CountEntries counts the entries matching the filter.
+func (s *Store) CountEntries(f EntryFilter) (int, error) {
+	f, err := s.withKnown(f)
+	if err != nil {
+		return 0, err
+	}
+	return s.countEntries(f)
 }
 
-// EntryIDs returns the ids of every entry matching the filter.
-func (s *Store) EntryIDs(f EntryFilter) ([]int64, error) {
+func (s *Store) countEntries(f EntryFilter) (int, error) {
+	if f.Imported == "unknown" { // all but the few that are known
+		known, rest := f, f
+		known.Imported, rest.Imported = "known", ""
+		n, err := s.countEntries(rest)
+		if err != nil {
+			return 0, err
+		}
+		k, err := s.countEntries(known)
+		return max(n-k, 0), err
+	}
 	where, args := f.where()
-	rows, err := s.db.Query(`SELECT e.id FROM `+entriesWithTests+` WHERE `+where+` ORDER BY e.id`, args...)
+	var n, tested int
+	if f.testMode() != testOnly {
+		// Counting needs no order: the planner picks the index that holds
+		// the columns of the filter, and does not read the table.
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM entries e WHERE `+where, args...).Scan(&n); err != nil {
+			return 0, err
+		}
+	}
+	if f.testMode() != testAny {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+testedEntries+` WHERE `+where, args...).Scan(&tested); err != nil {
+			return 0, err
+		}
+	}
+	if f.testMode() == testOnly {
+		return tested, nil
+	}
+	return max(n-tested, 0), nil
+}
+
+// entryIDs returns the ids of the entries matching the filter, in order.
+// A negative limit means all of them.
+func (s *Store) entryIDs(f EntryFilter, limit, offset int) ([]int64, error) {
+	where, args := f.where()
+	from := f.entries()
+	switch f.testMode() {
+	case testOnly:
+		from = testedEntries
+	case testNone:
+		from += ` LEFT JOIN entry_tests t` + testJoin
+		where += ` AND t.key IS NULL`
+	}
+	rows, err := s.db.Query(`SELECT e.id FROM `+from+` WHERE `+where+` ORDER BY e.id LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
 	}
@@ -392,6 +634,90 @@ func (s *Store) EntryIDs(f EntryFilter) ([]int64, error) {
 	return ids, rows.Err()
 }
 
+// withKnown loads what the filter needs to know about the channels.
+func (s *Store) withKnown(f EntryFilter) (EntryFilter, error) {
+	if f.Imported != "known" && f.Imported != "unknown" {
+		return f, nil
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT name FROM channels`)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return f, err
+		}
+		if k := NameKey(name); !seen[k] {
+			seen[k] = true
+			f.known = append(f.known, k)
+		}
+	}
+	return f, rows.Err()
+}
+
+func (s *Store) ListEntries(f EntryFilter, limit, offset int) ([]Entry, int, error) {
+	f, err := s.withKnown(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	total, err := s.countEntries(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	ids, err := s.entryIDs(f, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	items := make([]Entry, 0, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		chunk := ids[start:min(start+500, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.db.Query(`SELECT `+entryCols2+` FROM `+entriesWithTests+`
+			WHERE e.id IN (?`+strings.Repeat(`,?`, len(chunk)-1)+`) ORDER BY e.id`, args...)
+		if err != nil {
+			return nil, 0, err
+		}
+		for rows.Next() {
+			var e Entry
+			var result sql.NullString
+			if err := rows.Scan(&e.ID, &e.PlaylistID, &e.Key, &e.Name, &e.URL, &e.TvgID, &e.Logo, &e.Group, &e.UserAgent, &e.Lang,
+				&result, &e.TestedAt, &e.Score); err != nil {
+				rows.Close()
+				return nil, 0, err
+			}
+			if result.Valid {
+				e.Test = json.RawMessage(result.String)
+			}
+			items = append(items, e)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, 0, err
+		}
+	}
+	return items, total, nil
+}
+
+// AllEntries returns every entry matching the filter.
+func (s *Store) AllEntries(f EntryFilter) ([]Entry, error) {
+	items, _, err := s.ListEntries(f, -1, 0)
+	return items, err
+}
+
+// EntryIDs returns the ids of every entry matching the filter.
+func (s *Store) EntryIDs(f EntryFilter) ([]int64, error) {
+	f, err := s.withKnown(f)
+	if err != nil {
+		return nil, err
+	}
+	return s.entryIDs(f, -1, 0)
+}
+
 type GroupCount struct {
 	Group string `json:"group"`
 	Count int    `json:"count"`
@@ -399,6 +725,26 @@ type GroupCount struct {
 
 func (s *Store) ListGroups(playlistID int64) ([]GroupCount, error) {
 	rows, err := s.db.Query(`SELECT grp, COUNT(*) FROM entries WHERE playlist_id = ? GROUP BY grp ORDER BY grp COLLATE NOCASE`, playlistID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GroupCount{}
+	for rows.Next() {
+		var g GroupCount
+		if err := rows.Scan(&g.Group, &g.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// ListLanguages counts the entries of a playlist by language, most common
+// first; the empty language stands for the entries whose language is unknown.
+func (s *Store) ListLanguages(playlistID int64) ([]GroupCount, error) {
+	rows, err := s.db.Query(`SELECT lang, COUNT(*) FROM entries INDEXED BY entries_playlist_lang
+		WHERE playlist_id = ? GROUP BY 1 ORDER BY 2 DESC, 1`, playlistID)
 	if err != nil {
 		return nil, err
 	}
@@ -431,13 +777,13 @@ func (s *Store) GetEntry(id int64) (Entry, error) {
 
 // ----------------------------------------------------------------- channels
 
-const sourceCols = `id, channel_id, label, url, user_agent, priority, enabled, COALESCE(playlist_id, 0), entry_key, test_result, test_score, tested_at`
+const sourceCols = `id, channel_id, label, url, user_agent, priority, enabled, COALESCE(playlist_id, 0), entry_key, test_result, test_score, tested_at, lang`
 
 func scanSource(sc interface{ Scan(...any) error }) (Source, error) {
 	var src Source
 	var result string
 	err := sc.Scan(&src.ID, &src.ChannelID, &src.Label, &src.URL, &src.UserAgent, &src.Priority, &src.Enabled,
-		&src.PlaylistID, &src.EntryKey, &result, &src.Score, &src.TestedAt)
+		&src.PlaylistID, &src.EntryKey, &result, &src.Score, &src.TestedAt, &src.Lang)
 	if result != "" {
 		src.Test = json.RawMessage(result)
 	}
@@ -445,7 +791,7 @@ func scanSource(sc interface{ Scan(...any) error }) (Source, error) {
 }
 
 func (s *Store) loadChannels(where string, args ...any) ([]Channel, error) {
-	rows, err := s.db.Query(`SELECT id, name, number, logo, grp, tvg_id, enabled, quality, codec FROM channels `+where+
+	rows, err := s.db.Query(`SELECT id, name, number, logo, grp, tvg_id, enabled, quality, codec, fps, bitrate, lang, logo_manual FROM channels `+where+
 		` ORDER BY number, name COLLATE NOCASE, id`, args...)
 	if err != nil {
 		return nil, err
@@ -453,7 +799,7 @@ func (s *Store) loadChannels(where string, args ...any) ([]Channel, error) {
 	chans := []Channel{}
 	for rows.Next() {
 		c := Channel{Sources: []Source{}}
-		if err := rows.Scan(&c.ID, &c.Name, &c.Number, &c.Logo, &c.Group, &c.TvgID, &c.Enabled, &c.Quality, &c.Codec); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.pos, &c.Logo, &c.Group, &c.TvgID, &c.Enabled, &c.Quality, &c.Codec, &c.FPS, &c.Bitrate, &c.Lang, &c.LogoManual); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -482,9 +828,11 @@ func (s *Store) loadChannels(where string, args ...any) ([]Channel, error) {
 			return nil, err
 		}
 		if c := byID[src.ChannelID]; c != nil {
-			if p, ok := probe.ProfileFromJSON(src.Test); ok {
+			if p, kbps, ok := probe.MeasureFromJSON(src.Test); ok {
+				p = p.WithLang(src.Lang)
 				src.Profile = p.String()
-				src.Mismatch = c.Profile().Locked() && p != c.Profile()
+				src.Mismatch = c.Profile().Locked() && !c.Profile().Playable(p)
+				src.Differs = c.Profile().Locked() && !c.Profile().Keeps(p, kbps)
 			}
 			c.Sources = append(c.Sources, src)
 		}
@@ -492,9 +840,32 @@ func (s *Store) loadChannels(where string, args ...any) ([]Channel, error) {
 	return chans, rows.Err()
 }
 
-func (s *Store) ListChannels() ([]Channel, error) { return s.loadChannels(``) }
+// ListChannels returns the channels grouped by name, best quality first,
+// with their numbers.
+func (s *Store) ListChannels() ([]Channel, error) {
+	cs, err := s.loadChannels(``)
+	if err != nil {
+		return nil, err
+	}
+	return numberChannels(cs), nil
+}
 
+// GetChannel returns a channel with its number, which depends on the others.
 func (s *Store) GetChannel(id int64) (Channel, error) {
+	cs, err := s.ListChannels()
+	if err != nil {
+		return Channel{}, err
+	}
+	for _, c := range cs {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return Channel{}, ErrNotFound
+}
+
+// getChannel loads one channel without numbering it.
+func (s *Store) getChannel(id int64) (Channel, error) {
 	cs, err := s.loadChannels(`WHERE id = ?`, id)
 	if err != nil {
 		return Channel{}, err
@@ -505,21 +876,29 @@ func (s *Store) GetChannel(id int64) (Channel, error) {
 	return cs[0], nil
 }
 
-// CreateChannel inserts a channel. A Number of 0 means "next free number".
+// CreateChannel inserts a channel, last of the list unless it has a
+// Position or shares the name of another.
 func (s *Store) CreateChannel(c Channel) (Channel, error) {
-	res, err := s.db.Exec(`INSERT INTO channels (name, number, logo, grp, tvg_id, enabled, quality, codec)
-		VALUES (?, CASE WHEN ? > 0 THEN ? ELSE (SELECT COALESCE(MAX(number), 0) + 1 FROM channels) END, ?, ?, ?, ?, ?, ?)`,
-		c.Name, c.Number, c.Number, c.Logo, c.Group, c.TvgID, c.Enabled, c.Quality, c.Codec)
+	res, err := s.db.Exec(`INSERT INTO channels (name, number, logo, grp, tvg_id, enabled, quality, codec, fps, bitrate, lang, logo_manual)
+		VALUES (?, (SELECT COALESCE(MAX(number), 0) + 1 FROM channels), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.Name, c.Logo, c.Group, c.TvgID, c.Enabled, c.Quality, c.Codec, c.FPS, c.Bitrate, c.Lang, c.LogoManual)
 	if err != nil {
 		return Channel{}, err
 	}
 	id, _ := res.LastInsertId()
+	if c.Position > 0 {
+		if err := s.MoveGroup(c.Name, c.Position); err != nil {
+			return Channel{}, err
+		}
+	}
 	return s.GetChannel(id)
 }
 
+// UpdateChannel saves a channel; its place in the list is changed by MoveGroup.
 func (s *Store) UpdateChannel(c Channel) error {
-	return affected(s.db.Exec(`UPDATE channels SET name = ?, number = ?, logo = ?, grp = ?, tvg_id = ?, enabled = ?, quality = ?, codec = ? WHERE id = ?`,
-		c.Name, c.Number, c.Logo, c.Group, c.TvgID, c.Enabled, c.Quality, c.Codec, c.ID))
+	return affected(s.db.Exec(`UPDATE channels SET name = ?, logo = ?, grp = ?, tvg_id = ?, enabled = ?,
+		quality = ?, codec = ?, fps = ?, bitrate = ?, lang = ?, logo_manual = ? WHERE id = ?`,
+		c.Name, c.Logo, c.Group, c.TvgID, c.Enabled, c.Quality, c.Codec, c.FPS, c.Bitrate, c.Lang, c.LogoManual, c.ID))
 }
 
 func (s *Store) DeleteChannel(id int64) error {
@@ -661,8 +1040,8 @@ func (s *Store) ImportEntries(req ImportRequest) ([]int64, error) {
 		return nil, err
 	}
 	newChannel := func(e Entry, name string, p probe.Profile) (int64, error) {
-		res, err := tx.Exec(`INSERT INTO channels (name, number, logo, grp, tvg_id, quality, codec) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			name, nextNumber, e.Logo, e.Group, e.TvgID, p.Quality, p.Codec)
+		res, err := tx.Exec(`INSERT INTO channels (name, number, logo, grp, tvg_id, quality, codec, fps, bitrate, lang) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			name, nextNumber, e.Logo, e.Group, e.TvgID, p.Quality, p.Codec, p.FPS, p.Bitrate, p.Lang)
 		if err != nil {
 			return 0, err
 		}
@@ -670,8 +1049,8 @@ func (s *Store) ImportEntries(req ImportRequest) ([]int64, error) {
 		return res.LastInsertId()
 	}
 	addSource := func(channelID int64, e Entry, priority int) error {
-		_, err := tx.Exec(`INSERT INTO sources (channel_id, label, url, user_agent, priority, playlist_id, entry_key) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			channelID, labels[e.PlaylistID], e.URL, e.UserAgent, priority, e.PlaylistID, e.Key)
+		_, err := tx.Exec(`INSERT INTO sources (channel_id, label, url, user_agent, priority, playlist_id, entry_key, lang) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			channelID, labels[e.PlaylistID], e.URL, e.UserAgent, priority, e.PlaylistID, e.Key, e.Lang)
 		return err
 	}
 
@@ -682,18 +1061,16 @@ func (s *Store) ImportEntries(req ImportRequest) ([]int64, error) {
 			e.PlaylistID, e.Key, e.URL).Scan(&raw); err != nil {
 			return probe.Profile{}, false
 		}
-		return probe.ProfileFromJSON([]byte(raw))
+		p, ok := probe.ProfileFromJSON([]byte(raw))
+		return p.WithLang(e.Lang), ok
 	}
 
 	var touched []int64
 	switch req.Mode {
 	case ImportSeparate:
 		for _, e := range entries {
-			name, profile := e.Name, probe.Profile{}
-			if p, ok := profileOf(e); ok {
-				name, profile = p.Name(probe.BaseName(e.Name)), p
-			}
-			id, err := newChannel(e, name, profile)
+			profile, _ := profileOf(e)
+			id, err := newChannel(e, probe.BaseName(e.Name), profile)
 			if err != nil {
 				return nil, err
 			}
@@ -706,47 +1083,89 @@ func (s *Store) ImportEntries(req ImportRequest) ([]int64, error) {
 		var (
 			id       int64
 			priority int
-			lock     probe.Profile // profile every tested entry must have
-			lockedBy = "la chaîne"
+			lock     probe.Profile // profile of the channel receiving the entries
+			name     = strings.TrimSpace(req.Name)
+			model    = entries[0] // where new channels take their logo, group and guide id from
 		)
 		if req.Mode == ImportAppend {
 			id = req.ChannelID
-			err := tx.QueryRow(`SELECT c.quality, c.codec, COALESCE(MAX(s.priority), -1) + 1 FROM channels c
-				LEFT JOIN sources s ON s.channel_id = c.id WHERE c.id = ? GROUP BY c.id`, id).Scan(&lock.Quality, &lock.Codec, &priority)
+			err := tx.QueryRow(`SELECT c.name, c.logo, c.grp, c.tvg_id, c.quality, c.codec, c.fps, c.bitrate, c.lang, COALESCE(MAX(s.priority), -1) + 1
+				FROM channels c LEFT JOIN sources s ON s.channel_id = c.id WHERE c.id = ? GROUP BY c.id`, id).
+				Scan(&name, &model.Logo, &model.Group, &model.TvgID, &lock.Quality, &lock.Codec, &lock.FPS, &lock.Bitrate, &lock.Lang, &priority)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("chaîne %d: %w", id, ErrNotFound)
 			} else if err != nil {
 				return nil, err
 			}
+		} else if name == "" {
+			name = probe.BaseName(entries[0].Name)
 		}
+		// A channel only holds streams of its own profile. The tested entries
+		// of another one are not refused: each profile gets its own channel,
+		// of the same name.
+		type variant struct {
+			profile probe.Profile
+			entries []Entry
+		}
+		var (
+			mine   []Entry
+			others []*variant
+		)
 		for _, e := range entries {
 			p, ok := profileOf(e)
 			switch {
 			case !ok:
+				mine = append(mine, e) // never tested: nothing says it differs
 			case !lock.Locked():
-				lock, lockedBy = p, "« "+e.Name+" »"
-			case p != lock:
-				return nil, fmt.Errorf("%w: « %s » est en %s alors que %s est en %s", ErrProfile, e.Name, p, lockedBy, lock)
+				lock = p
+				mine = append(mine, e)
+			case p == lock:
+				mine = append(mine, e)
+			default:
+				var v *variant
+				for _, o := range others {
+					if o.profile == p {
+						v = o
+					}
+				}
+				if v == nil {
+					v = &variant{profile: p}
+					others = append(others, v)
+				}
+				v.entries = append(v.entries, e)
 			}
 		}
 		if req.Mode == ImportMerge {
-			name := strings.TrimSpace(req.Name)
-			if name == "" {
-				name = entries[0].Name
-				if lock.Locked() {
-					name = lock.Name(probe.BaseName(name))
-				}
-			}
-			if id, err = newChannel(entries[0], name, lock); err != nil {
+			if id, err = newChannel(model, name, lock); err != nil {
 				return nil, err
 			}
 		}
-		for i, e := range entries {
+		for i, e := range mine {
 			if err := addSource(id, e, priority+i); err != nil {
 				return nil, err
 			}
 		}
 		touched = []int64{id}
+		for _, v := range others {
+			var vid int64
+			var vprio int
+			p := v.profile
+			err := tx.QueryRow(`SELECT c.id, COALESCE(MAX(s.priority), -1) + 1 FROM channels c LEFT JOIN sources s ON s.channel_id = c.id
+				WHERE c.id != ? AND c.name = ? COLLATE NOCASE AND c.quality = ? AND c.codec = ? AND c.fps = ? AND c.bitrate = ? AND c.lang = ?
+				GROUP BY c.id ORDER BY c.id LIMIT 1`, id, name, p.Quality, p.Codec, p.FPS, p.Bitrate, p.Lang).Scan(&vid, &vprio)
+			if errors.Is(err, sql.ErrNoRows) {
+				vid, err = newChannel(model, name, p)
+			}
+			if err != nil {
+				return nil, err
+			}
+			for i, e := range v.entries {
+				if err := addSource(vid, e, vprio+i); err != nil {
+					return nil, err
+				}
+			}
+			touched = append(touched, vid)
+		}
 	default:
 		return nil, fmt.Errorf("mode d'import inconnu: %q", req.Mode)
 	}

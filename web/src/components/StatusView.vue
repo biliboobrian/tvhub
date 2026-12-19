@@ -73,7 +73,7 @@ onBeforeUnmount(() => clearInterval(timer))
           </td>
           <td>
             <span class="badge" :class="h.state === 'streaming' ? 'ok' : 'warn'">
-              {{ h.state === 'streaming' ? 'En lecture' : 'Connexion…' }}
+              {{ h.state === 'streaming' ? 'En lecture' : h.state === 'reconnecting' ? 'Reconnexion…' : 'Connexion…' }}
             </span>
           </td>
           <td>{{ h.source }} <span class="muted">({{ h.source_index + 1 }}/{{ h.source_count }})</span></td>

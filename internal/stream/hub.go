@@ -17,10 +17,18 @@ import (
 const (
 	tsPacket  = 188
 	chunkSize = tsPacket * 64 // ~12 KB, unit of the viewers' queues
-	// A hub gives up after this many passes over its sources without a byte.
+	// A hub that never played gives up after this many passes over its
+	// sources without a byte. One that was playing keeps reconnecting for
+	// Options.ReconnectTimeout instead.
 	maxEmptyRounds = 2
+	// Longest pause between two passes over the sources while reconnecting.
+	maxRetryDelay = 5 * time.Second
 	// Media kept waiting at most, whatever the source sends in advance.
 	maxHold = 45 * time.Second
+	// A source that closes by itself after playing at least this long is
+	// reconnected rather than replaced: many servers end the connection
+	// every few tens of seconds and expect the player to come back.
+	minSession = 5 * time.Second
 )
 
 // Source is one upstream URL able to feed a channel.
@@ -41,6 +49,7 @@ type Options struct {
 	IdleTimeout       time.Duration // upstream kept alive after the last viewer left
 	StallTimeout      time.Duration // max silence from a source that never sent anything
 	RetryDelay        time.Duration // pause before retrying when nothing works
+	ReconnectTimeout  time.Duration // how long a stream that was playing keeps trying to come back
 	BufferTime        time.Duration // media held back before being sent (failover margin)
 	SwitchAfter       time.Duration // silence after which a source that is running dry is replaced
 }
@@ -59,6 +68,9 @@ func NewManager(open Opener, opts Options) *Manager {
 	}
 	if opts.RetryDelay <= 0 {
 		opts.RetryDelay = time.Second
+	}
+	if opts.ReconnectTimeout <= 0 {
+		opts.ReconnectTimeout = 2 * time.Minute
 	}
 	if opts.BufferTime <= 0 {
 		opts.BufferTime = 3 * time.Second
@@ -152,7 +164,7 @@ type ClientInfo struct {
 type Status struct {
 	Key         string       `json:"key"`
 	Name        string       `json:"name"`
-	State       string       `json:"state"` // "connecting" or "streaming"
+	State       string       `json:"state"` // "connecting", "streaming" or "reconnecting"
 	Source      string       `json:"source"`
 	SourceIndex int          `json:"source_index"`
 	SourceCount int          `json:"source_count"`
@@ -466,54 +478,76 @@ func (h *Hub) playout() {
 // ----------------------------------------------------------------- source
 
 // run feeds the hub from its sources, in priority order, switching to the
-// next one whenever the current one fails, ends or stalls.
+// next one whenever the current one fails or stalls. A source that simply
+// closes the connection after playing for a while is reconnected.
+//
+// Once the stream has played, losing every source (even the only one) does
+// not end it: the hub keeps reconnecting, viewers stay attached and the
+// picture resumes as soon as a source answers again.
 func (h *Hub) run() {
 	defer h.shutdown()
-	empty := 0 // consecutive attempts that produced nothing
-	for idx := 0; h.ctx.Err() == nil; idx = (idx + 1) % len(h.sources) {
+	empty := 0             // consecutive attempts that produced nothing
+	var lastData time.Time // when a source last delivered something; zero = never
+	for idx := 0; h.ctx.Err() == nil; {
 		h.mu.Lock()
 		h.srcIndex = idx
 		if !h.playing || len(h.hold) == 0 {
 			h.state = "connecting"
+			if !lastData.IsZero() {
+				h.state = "reconnecting"
+			}
 		}
 		h.mu.Unlock()
 
-		n, err := h.pump(h.sources[idx])
+		began := time.Now()
+		n, stalled, err := h.pump(h.sources[idx])
 		if h.ctx.Err() != nil {
 			return
 		}
+		played := idx
+		if n == 0 || stalled || time.Since(began) < minSession {
+			idx = (idx + 1) % len(h.sources)
+		}
 		h.mu.Lock()
-		h.lastErr = fmt.Sprintf("%s: %v", h.sources[idx].Label, err)
+		h.lastErr = fmt.Sprintf("%s: %v", h.sources[played].Label, err)
 		margin := h.marginLocked(time.Now())
 		h.mu.Unlock()
 		log.Printf("stream %q: source %d/%d (%s) stopped after %d bytes, %s in the buffer: %v",
-			h.name, idx+1, len(h.sources), h.sources[idx].Label, n, margin.Round(100*time.Millisecond), err)
+			h.name, played+1, len(h.sources), h.sources[played].Label, n, margin.Round(100*time.Millisecond), err)
 
 		if n > 0 {
-			empty = 0
-			continue // it was working: replace it at once, viewers are on the buffer
+			empty, lastData = 0, time.Now()
+			continue // it was working: carry on at once, viewers are on the buffer
 		}
-		if empty++; empty >= maxEmptyRounds*len(h.sources) {
+		empty++
+		if lastData.IsZero() {
+			if empty >= maxEmptyRounds*len(h.sources) {
+				return // never played: tell the viewer at once
+			}
+		} else if time.Since(lastData) >= h.m.opts.ReconnectTimeout {
+			log.Printf("stream %q: no source came back in %s, giving up", h.name, h.m.opts.ReconnectTimeout)
 			return
 		}
-		if empty%len(h.sources) == 0 { // every source just failed: breathe
+		if empty%len(h.sources) == 0 { // every source just failed: breathe, longer each time
+			delay := min(h.m.opts.RetryDelay<<min(empty/len(h.sources)-1, 6), maxRetryDelay)
 			select {
 			case <-h.ctx.Done():
 				return
-			case <-time.After(h.m.opts.RetryDelay):
+			case <-time.After(delay):
 			}
 		}
 	}
 }
 
-// pump relays one source until it fails and returns how much it delivered.
-func (h *Hub) pump(src Source) (int64, error) {
+// pump relays one source until it fails and returns how much it delivered,
+// and whether it was abandoned because it stopped sending.
+func (h *Hub) pump(src Source) (int64, bool, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 
 	rc, err := h.m.open(ctx, src)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer rc.Close()
 
@@ -552,7 +586,7 @@ func (h *Hub) pump(src Source) (int64, error) {
 					// Viewers are living on the buffer: a replacement that
 					// does not even start is not worth waiting for.
 					why = fmt.Sprintf("aucune donnée reçue pendant %s", noData)
-				case total.Load() > 0 && silence >= max(opts.SwitchAfter, 2*time.Duration(rhythm.Load())) &&
+				case total.Load() > 0 && silence >= max(opts.SwitchAfter, 2*time.Duration(rhythm.Load()), min(h.margin()/4, 8*time.Second)) &&
 					h.margin() < max(low, time.Duration(trough.Load())-opts.SwitchAfter):
 					// Blocked: silent for twice as long as its usual pauses,
 					// and the buffer has fallen under the level it normally
@@ -561,7 +595,9 @@ func (h *Hub) pump(src Source) (int64, error) {
 					// a source is not late, it is waiting for us. Acting as
 					// soon as the level drops (rather than when the buffer
 					// is nearly empty) leaves the replacement a chance to
-					// still carry the frames we stopped on.
+					// still carry the frames we stopped on. A deep buffer buys
+					// patience: there is no hurry while it holds many times
+					// the silence.
 					why = fmt.Sprintf("flux bloqué depuis %s", silence.Round(100*time.Millisecond))
 				default:
 					continue
@@ -598,12 +634,13 @@ func (h *Hub) pump(src Source) (int64, error) {
 			carry = copy(buf, buf[whole:avail])
 		}
 		if err != nil {
-			if why := reason.Load(); why != nil {
+			why := reason.Load()
+			if why != nil {
 				err = errors.New(*why)
 			} else if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				err = errors.New("flux terminé par la source")
 			}
-			return total.Load(), err
+			return total.Load(), why != nil, err
 		}
 	}
 }

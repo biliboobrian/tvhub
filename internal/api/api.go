@@ -21,6 +21,7 @@ import (
 	"tvhub/internal/config"
 	"tvhub/internal/m3u"
 	"tvhub/internal/probe"
+	"tvhub/internal/stalker"
 	"tvhub/internal/store"
 	"tvhub/internal/stream"
 )
@@ -34,19 +35,22 @@ type Server struct {
 	cfg   config.Config
 	store *store.Store
 	mgr   *stream.Manager
+	links *stalker.Resolver // sessions on the Stalker portals
 	http  *http.Client
 
 	epgHTTP *http.Client // no overall timeout: guides can be very large
 	epgMu   sync.Mutex   // one guide download at a time
 	epgKick chan struct{}
 
+	logos logoCatalog // public catalogue of channel logos
+
 	testMu sync.Mutex
 	tests  map[int64]*testJob // playlist id -> last test run
 }
 
-func New(cfg config.Config, st *store.Store, mgr *stream.Manager) *Server {
+func New(cfg config.Config, st *store.Store, mgr *stream.Manager, links *stalker.Resolver) *Server {
 	return &Server{
-		cfg: cfg, store: st, mgr: mgr,
+		cfg: cfg, store: st, mgr: mgr, links: links,
 		http:    &http.Client{Timeout: 2 * time.Minute},
 		epgHTTP: &http.Client{},
 		epgKick: make(chan struct{}, 1),
@@ -78,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/playlists/{id}/entries", s.handleListEntries)
 	admin("GET /api/playlists/{id}/entry-ids", s.handleEntryIDs)
 	admin("GET /api/playlists/{id}/groups", s.handleListGroups)
+	admin("GET /api/playlists/{id}/languages", s.handleListLanguages)
 	admin("GET /api/preview/{id}", s.handlePreview)
 	admin("POST /api/playlists/{id}/test", s.handleStartTest)
 	admin("GET /api/playlists/{id}/test", s.handleTestStatus)
@@ -85,6 +90,11 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/playlists/{id}/add-matching", s.handleAddMatching)
 	admin("GET /api/entries/{id}/tests", s.handleTestHistory)
 	admin("POST /api/channels/{id}/sources/sort", s.handleSortSources)
+
+	admin("GET /api/import", s.handleGeneralImport)
+	admin("POST /api/import/test", s.handleGeneralTest)
+	admin("DELETE /api/import/test", s.handleGeneralCancel)
+	admin("POST /api/import/add", s.handleGeneralAdd)
 
 	admin("GET /api/epg/sources", s.handleListGuides)
 	admin("POST /api/epg/sources", s.handleAddGuide)
@@ -219,10 +229,14 @@ func (s *Server) handleStopHub(w http.ResponseWriter, r *http.Request) {
 // -------------------------------------------------------------- playlists
 
 type playlistInput struct {
+	Kind         string `json:"kind"` // "m3u" (default) or "stalker"
 	Name         string `json:"name"`
-	URL          string `json:"url"`
+	URL          string `json:"url"` // of the M3U, or of the Stalker portal
+	MAC          string `json:"mac"` // Stalker only
 	RefreshHours int    `json:"refresh_hours"`
 	Content      string `json:"content"` // M3U text, instead of a URL
+	// OnlyKnown keeps only the streams of the channels that already exist.
+	OnlyKnown bool `json:"only_known"`
 
 	// Test, when set, starts a test of every stream right after the import.
 	Test *testRequest `json:"test"`
@@ -241,7 +255,39 @@ func (in *playlistInput) validate() error {
 	if in.RefreshHours < 0 || in.URL == "" {
 		in.RefreshHours = 0
 	}
+	switch in.Kind {
+	case "", store.KindM3U:
+		in.Kind, in.MAC = store.KindM3U, ""
+	case store.KindStalker:
+		if in.URL == "" {
+			return errors.New("l'URL du portail est obligatoire")
+		}
+		mac, err := stalker.NormalizeMAC(in.MAC)
+		if err != nil {
+			return err
+		}
+		in.MAC, in.Content = mac, ""
+	default:
+		return fmt.Errorf("type de playlist inconnu: %q", in.Kind)
+	}
 	return nil
+}
+
+func (in playlistInput) playlist(id int64) store.Playlist {
+	return store.Playlist{ID: id, Kind: in.Kind, Name: in.Name, URL: in.URL, MAC: in.MAC, OnlyKnown: in.OnlyKnown, RefreshHours: in.RefreshHours}
+}
+
+// stalkerEntries turns the channels of a portal into playlist entries. Their
+// URL is a pseudo URL, resolved into a fresh link each time it is played.
+func stalkerEntries(playlistID int64, chans []stalker.Channel) []m3u.Entry {
+	entries := make([]m3u.Entry, len(chans))
+	for i, c := range chans {
+		entries[i] = m3u.Entry{
+			Name: c.Name, URL: stalker.URL(playlistID, c.Cmd), TvgID: c.XMLTVID,
+			Logo: c.Logo, Group: c.Genre, Key: "ch:" + c.ID,
+		}
+	}
+	return entries
 }
 
 func (s *Server) handleListPlaylists(w http.ResponseWriter, r *http.Request) {
@@ -274,14 +320,38 @@ func (s *Server) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("indiquez une URL ou un fichier M3U"))
 		return
 	}
-	// Parse before creating anything, so a bad playlist leaves no trace.
-	entries, guides, err := s.loadEntries(r.Context(), in.URL, in.Content)
+	// Load before creating anything, so a bad playlist leaves no trace.
+	var (
+		entries []m3u.Entry
+		guides  []string
+		chans   []stalker.Channel
+		err     error
+	)
+	if in.Kind == store.KindStalker {
+		chans, err = stalker.New(in.URL, in.MAC).Channels(r.Context())
+	} else {
+		entries, guides, err = s.loadEntries(r.Context(), in.URL, in.Content)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	p, err := s.store.CreatePlaylist(in.Name, in.URL, in.RefreshHours)
+	p, err := s.store.CreatePlaylist(in.playlist(0))
 	if err != nil {
+		fail(w, err)
+		return
+	}
+	if in.Kind == store.KindStalker {
+		entries = stalkerEntries(p.ID, chans)
+	}
+	if entries, err = s.keepKnown(p, entries); err == nil && p.OnlyKnown && len(entries) == 0 {
+		err = errors.New("aucun flux de cette source ne correspond à une chaîne existante")
+		s.store.DeletePlaylist(p.ID)
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err != nil {
+		s.store.DeletePlaylist(p.ID)
 		fail(w, err)
 		return
 	}
@@ -305,12 +375,18 @@ func (s *Server) handleUpdatePlaylist(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	id := pathID(r)
+	old, err := s.store.GetPlaylist(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	in.Kind = old.Kind
 	if err := in.validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	id := pathID(r)
-	if err := s.store.UpdatePlaylist(id, in.Name, in.URL, in.RefreshHours); err != nil {
+	if err := s.store.UpdatePlaylist(in.playlist(id)); err != nil {
 		fail(w, err)
 		return
 	}
@@ -318,6 +394,10 @@ func (s *Server) handleUpdatePlaylist(w http.ResponseWriter, r *http.Request) {
 		entries, guides, err := s.loadEntries(r.Context(), "", in.Content)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if entries, err = s.keepKnown(in.playlist(id), entries); err != nil {
+			fail(w, err)
 			return
 		}
 		if err := s.replaceEntries(id, entries); err != nil {
@@ -385,7 +465,24 @@ func (s *Server) loadEntries(ctx context.Context, rawURL, content string) ([]m3u
 }
 
 func (s *Server) refresh(ctx context.Context, p store.Playlist) error {
-	entries, guides, err := s.loadEntries(ctx, p.URL, "")
+	var (
+		entries []m3u.Entry
+		guides  []string
+		err     error
+	)
+	if p.Kind == store.KindStalker {
+		var c *stalker.Client
+		if c, err = s.links.Client(p.ID); err == nil {
+			var chans []stalker.Channel
+			chans, err = c.Channels(ctx)
+			entries = stalkerEntries(p.ID, chans)
+		}
+	} else {
+		entries, guides, err = s.loadEntries(ctx, p.URL, "")
+	}
+	if err == nil {
+		entries, err = s.keepKnown(p, entries)
+	}
 	if err == nil {
 		err = s.replaceEntries(p.ID, entries)
 	}
@@ -395,6 +492,29 @@ func (s *Server) refresh(ctx context.Context, p store.Playlist) error {
 	}
 	s.syncGuides(p, guides)
 	return nil
+}
+
+// keepKnown drops, for a playlist that asks for it, the streams whose name
+// is not the one of an existing channel ("TF1 FHD" is a stream of "TF1").
+func (s *Server) keepKnown(p store.Playlist, entries []m3u.Entry) ([]m3u.Entry, error) {
+	if !p.OnlyKnown {
+		return entries, nil
+	}
+	chans, err := s.store.ListChannels()
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]bool, len(chans))
+	for _, c := range chans {
+		known[nameKey(c.Name)] = true
+	}
+	kept := make([]m3u.Entry, 0, len(entries))
+	for _, e := range entries {
+		if known[nameKey(e.Name)] {
+			kept = append(kept, e)
+		}
+	}
+	return kept, nil
 }
 
 // syncGuides registers the programme guides that come with a playlist.
@@ -444,7 +564,14 @@ func entryFilter(r *http.Request) store.EntryFilter {
 		Query:      strings.TrimSpace(q.Get("q")),
 		Group:      q.Get("group"),
 		HasGroup:   q.Has("group"),
+		Lang:       q.Get("lang"),
+		HasLang:    q.Has("lang"),
 		Verdict:    q.Get("verdict"),
+		Quality:    q.Get("quality"),
+		Codec:      strings.ToLower(q.Get("codec")),
+		Bitrate:    q.Get("bitrate"),
+		Stability:  q.Get("stability"),
+		Imported:   q.Get("imported"),
 	}
 }
 
@@ -498,6 +625,23 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, gs)
 }
 
+func (s *Server) handleListLanguages(w http.ResponseWriter, r *http.Request) {
+	ls, err := s.store.ListLanguages(pathID(r))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	type langCount struct {
+		Lang  string `json:"lang"`
+		Count int    `json:"count"`
+	}
+	out := make([]langCount, len(ls))
+	for i, l := range ls {
+		out[i] = langCount{Lang: l.Group, Count: l.Count}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // --------------------------------------------------------------- channels
 
 func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
@@ -536,6 +680,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	c.LogoManual = c.Logo != ""
 	c, err := s.store.CreateChannel(c)
 	if err != nil {
 		fail(w, err)
@@ -557,21 +702,29 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	c.Lang = strings.ToUpper(strings.TrimSpace(c.Lang))
+	// A logo typed by hand is kept; emptied, it follows the guide again.
+	c.Logo = strings.TrimSpace(c.Logo)
+	c.LogoManual = c.Logo != "" && (old.LogoManual || c.Logo != old.Logo)
 	if c.Quality == "" {
-		c.Codec = ""
+		c.SetProfile(probe.Profile{}) // not locked: set by the first test of a source
 	} else if c.Codec == "" {
 		c.Codec = "h264"
 	}
 	if c.Profile() != old.Profile() {
-		// The name follows the profile, and the sources allowed to play change.
-		if c.Profile().Locked() {
-			c.Name = c.Profile().Name(probe.BaseName(c.Name))
-		}
-		s.mgr.Close(hubKey(c.ID))
+		s.mgr.Close(hubKey(c.ID)) // the sources allowed to play change
 	}
 	if err := s.store.UpdateChannel(c); err != nil {
 		fail(w, err)
 		return
+	}
+	// The place in the list belongs to the name: every channel called
+	// like this one moves with it.
+	if c.Position > 0 && (c.Position != old.Position || store.GroupKey(c.Name) != store.GroupKey(old.Name)) {
+		if err := s.store.MoveGroup(c.Name, c.Position); err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	if !c.Enabled {
 		s.mgr.Close(hubKey(c.ID))
@@ -598,6 +751,18 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	var req store.ImportRequest
 	if !readJSON(w, r, &req) {
+		return
+	}
+	// Only measured streams become sources: their characteristics decide
+	// which channel they belong to.
+	if n, err := s.store.Untested(req.EntryIDs); err != nil {
+		fail(w, err)
+		return
+	} else if n == 1 && len(req.EntryIDs) == 1 {
+		writeErr(w, http.StatusConflict, errors.New("ce flux n'a pas été testé : testez-le avant de l'ajouter à une chaîne"))
+		return
+	} else if n > 0 {
+		writeErr(w, http.StatusConflict, fmt.Errorf("%d flux sur %d n'ont pas été testés : testez-les avant de les ajouter à une chaîne", n, len(req.EntryIDs)))
 		return
 	}
 	ids, err := s.store.ImportEntries(req)
@@ -726,11 +891,12 @@ func (s *Server) handleOutputM3U(w http.ResponseWriter, r *http.Request) {
 	base, token := s.baseURL(r), s.tokenQuery()
 	var b strings.Builder
 	fmt.Fprintf(&b, "#EXTM3U url-tvg=\"%[1]s\" x-tvg-url=\"%[1]s\"\n", base+"/epg.xml"+token)
+	names := outputNames(chans)
 	for _, c := range chans {
-		if !c.Enabled || len(activeSources(c)) == 0 {
+		if !c.Published() {
 			continue
 		}
-		name := strings.NewReplacer("\r", " ", "\n", " ").Replace(c.Name)
+		name := strings.NewReplacer("\r", " ", "\n", " ").Replace(names[c.ID])
 		fmt.Fprintf(&b, "#EXTINF:-1 tvg-id=\"%s\" tvg-chno=\"%d\" tvg-name=\"%s\" tvg-logo=\"%s\" group-title=\"%s\",%s\n",
 			attr(c.TvgID), c.Number, attr(c.Name), attr(c.Logo), attr(c.Group), name)
 		fmt.Fprintf(&b, "%s/stream/%d.ts%s\n", base, c.ID, token)
@@ -740,10 +906,58 @@ func (s *Server) handleOutputM3U(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, b.String())
 }
 
+// outputNames names the published channels for the players: the bare name
+// when it is the only one, otherwise followed by what tells it apart from
+// the others of that name, and no more ("TF1 FHD 50ips", "TF1 FHD 25ips",
+// "TF1 HD").
+func outputNames(chans []store.Channel) map[int64]string {
+	parts := func(c store.Channel) []string {
+		fps, rate := "", ""
+		if c.FPS > 0 {
+			fps = fmt.Sprintf("%dips", c.FPS)
+		}
+		if c.Bitrate != "" {
+			rate = c.Bitrate + "Mb/s"
+		}
+		return []string{c.Quality, fps, c.Lang, rate, strings.ToUpper(c.Codec)}
+	}
+	groups := map[string][]store.Channel{}
+	for _, c := range chans {
+		if c.Published() {
+			k := store.GroupKey(c.Name)
+			groups[k] = append(groups[k], c)
+		}
+	}
+	names := map[int64]string{}
+	for _, g := range groups {
+		for _, c := range g {
+			mine, others := parts(c), g
+			label := []string{c.Name}
+			for i := 0; i < len(mine) && len(others) > 1; i++ {
+				var same []store.Channel
+				for _, o := range others {
+					if parts(o)[i] == mine[i] {
+						same = append(same, o)
+					}
+				}
+				if len(same) == len(others) && i > 0 {
+					continue // tells nothing apart
+				}
+				if mine[i] != "" {
+					label = append(label, mine[i])
+				}
+				others = same
+			}
+			names[c.ID] = strings.Join(label, " ")
+		}
+	}
+	return names
+}
+
 func activeSources(c store.Channel) []stream.Source {
 	var out []stream.Source
 	for _, src := range c.Sources {
-		// A source of another quality or codec than the channel is never played.
+		// A source of another quality, codec or frame rate than the channel is never played.
 		if src.Enabled && !src.Mismatch {
 			label := src.Label
 			if label == "" {

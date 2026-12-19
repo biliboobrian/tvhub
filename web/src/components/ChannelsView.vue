@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, attempt, channelStreamUrl, notify, play, ui } from '../api.js'
 import ChannelEditor from './ChannelEditor.vue'
-import { profileLabel, stability, stabilityDetail, when } from '../tests.js'
+import { profileLabel, profileParts, stability, stabilityDetail, when } from '../tests.js'
 
 defineEmits(['go-playlists'])
 
@@ -39,8 +39,26 @@ function onAir(c) {
 const shown = computed(() => {
   const q = filter.value.trim().toLowerCase()
   if (!q) return channels.value
-  return channels.value.filter((c) => c.name.toLowerCase().includes(q) || c.group.toLowerCase().includes(q))
+  return channels.value.filter((c) => c.name.toLowerCase().includes(q) || c.group.toLowerCase().includes(q) || profileLabel(c).toLowerCase().includes(q))
 })
+
+/** The channels shown, gathered by name: the server sends them in that order. */
+const groups = computed(() => {
+  const out = []
+  for (const c of shown.value) {
+    const key = c.name.trim().toLowerCase()
+    const last = out[out.length - 1]
+    if (last && last.key === key) last.channels.push(c)
+    else out.push({ key, channels: [c] })
+  }
+  return out
+})
+
+/** The three digits shared by the published channels of a name. */
+function groupNumber(g) {
+  const n = g.channels.find((c) => c.number)?.number
+  return n ? Math.floor(n / 10) : null
+}
 
 /** Channel id -> stability of its playable sources. */
 const stab = computed(() => Object.fromEntries(channels.value.map((c) => [c.id, stability(c.sources)])))
@@ -73,7 +91,7 @@ async function load() {
 
 async function toggle(c) {
   const updated = await attempt(() => api.put(`/api/channels/${c.id}`, { ...c, enabled: !c.enabled }))
-  if (updated) Object.assign(c, updated)
+  if (updated) load() // the numbers of the others follow
 }
 
 async function remove(c) {
@@ -138,9 +156,10 @@ onBeforeUnmount(() => clearInterval(guideTimer))
     <table v-if="channels.length" class="table">
       <thead>
         <tr>
-          <th class="num">N°</th>
           <th></th>
-          <th>Nom</th>
+          <th>Chaîne</th>
+          <th class="num" title="Trois chiffres pour la chaîne, le quatrième pour la qualité : 1 pour la meilleure proposée. Seules les chaînes publiées dans le M3U sont numérotées.">N°</th>
+          <th>Caractéristiques</th>
           <th>Groupe</th>
           <th>En ce moment</th>
           <th>Sources</th>
@@ -149,16 +168,25 @@ onBeforeUnmount(() => clearInterval(guideTimer))
           <th></th>
         </tr>
       </thead>
-      <tbody>
-        <tr v-for="c in shown" :key="c.id" :class="{ off: !c.enabled }">
-          <td class="num">{{ c.number }}</td>
-          <td class="logo"><img v-if="c.logo" :src="c.logo" alt="" loading="lazy" referrerpolicy="no-referrer" /></td>
-          <td>
+      <tbody v-for="g in groups" :key="g.key" class="channel-group">
+        <tr v-for="(c, i) in g.channels" :key="c.id" :class="{ off: !c.enabled }">
+          <td v-if="i === 0" class="logo group-cell" :rowspan="g.channels.length"><img v-if="c.logo" :key="c.logo" :src="c.logo" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.style.visibility = 'hidden'" /></td>
+          <td v-if="i === 0" class="group-cell" :rowspan="g.channels.length">
             <strong>{{ c.name }}</strong>
-            <div class="small">
-              <span v-if="c.quality" class="muted" title="Profil verrouillé : seules les sources de cette qualité et de ce codec sont lues">🔒 {{ profileLabel(c) }}</span>
-              <span v-else class="muted" title="Le profil sera fixé au premier test d’une de ses sources">profil non mesuré</span>
-              <span v-if="c.sources.some((s) => s.mismatch)" class="error-text"> · {{ c.sources.filter((s) => s.mismatch).length }} source(s) hors profil</span>
+            <div class="muted small">
+              <template v-if="groupNumber(g)">n° {{ groupNumber(g) }}</template>
+              <template v-else>hors M3U</template>
+              <template v-if="g.channels.length > 1"> · {{ g.channels.length }} qualités</template>
+            </div>
+          </td>
+          <td class="num"><strong v-if="c.number">{{ c.number }}</strong><span v-else class="muted" title="Non publiée dans le M3U : pas de numéro">—</span></td>
+          <td>
+            <div class="small profile">
+              <template v-if="c.quality">
+                <span v-for="p in profileParts(c)" :key="p.key" class="badge" :title="p.title">{{ p.label }}</span>
+              </template>
+              <span v-else class="muted" title="Les caractéristiques seront fixées au premier test d’une de ses sources">caractéristiques non mesurées</span>
+              <span v-if="c.sources.some((s) => s.mismatch)" class="error-text"> {{ c.sources.filter((s) => s.mismatch).length }} source(s) hors profil</span>
             </div>
           </td>
           <td class="muted">{{ c.group }}</td>
@@ -187,7 +215,7 @@ onBeforeUnmount(() => clearInterval(guideTimer))
             </label>
           </td>
           <td class="actions">
-            <button class="btn" :disabled="!c.enabled || !activeCount(c)" @click="play(c.name, channelStreamUrl(c.id))">Regarder</button>
+            <button class="btn" :disabled="!c.enabled || !activeCount(c)" @click="play([c.name, profileLabel(c)].filter(Boolean).join(' — '), channelStreamUrl(c.id))">Regarder</button>
             <button class="btn" @click="editing = c.id">Modifier</button>
             <button class="btn danger" @click="remove(c)">Supprimer</button>
           </td>

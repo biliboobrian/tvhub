@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tvhub/internal/lang"
 )
 
 const (
@@ -43,6 +45,8 @@ type Result struct {
 	FPS          float64 `json:"fps"`
 	VideoCodec   string  `json:"video_codec"`
 	AudioCodec   string  `json:"audio_codec"`
+	// Languages of the audio tracks, when the stream tags them ("FR", "EN").
+	Languages []string `json:"languages,omitempty"`
 
 	Stable    bool     `json:"stable"`
 	Speed     float64  `json:"speed"`      // media seconds received per second; < 1 means buffering
@@ -64,21 +68,23 @@ func (r Result) Suspect() bool {
 }
 
 var (
-	videoRe    = regexp.MustCompile(`Stream #\d+:\d+.*?: Video: (\w+)`)
-	audioRe    = regexp.MustCompile(`Stream #\d+:\d+.*?: Audio: (\w+)`)
-	sizeRe     = regexp.MustCompile(`, (\d{2,5})x(\d{2,5})[\s,\[]`)
-	fpsRe      = regexp.MustCompile(`([\d.]+) (?:fps|tbr)`)
-	outTimeRe  = regexp.MustCompile(`^out_time_(?:us|ms)=(\d+)`)
-	progressRe = regexp.MustCompile(`^[a-z_0-9]+=`)
-	glitchRe   = regexp.MustCompile(`(?i)corrupt|mismatch|discontinuity|non-monoton|timed out|connection reset|i/o error`)
-	failureRe  = regexp.MustCompile(`(?i)error|refused|returned|invalid|timed out|unauthorized|forbidden|not found`)
-	prefixRe   = regexp.MustCompile(`^\[[^\]]*\]\s*`)
+	videoRe     = regexp.MustCompile(`Stream #\d+:\d+.*?: Video: (\w+)`)
+	audioRe     = regexp.MustCompile(`Stream #\d+:\d+.*?: Audio: (\w+)`)
+	trackLangRe = regexp.MustCompile(`^Stream #\d+:\d+(?:\[[^\]]*\])?\((\w+)\)`)
+	sizeRe      = regexp.MustCompile(`, (\d{2,5})x(\d{2,5})[\s,\[]`)
+	fpsRe       = regexp.MustCompile(`([\d.]+) (?:fps|tbr)`)
+	outTimeRe   = regexp.MustCompile(`^out_time_(?:us|ms)=(\d+)`)
+	progressRe  = regexp.MustCompile(`^[a-z_0-9]+=`)
+	glitchRe    = regexp.MustCompile(`(?i)corrupt|mismatch|discontinuity|non-monoton|timed out|connection reset|i/o error`)
+	failureRe   = regexp.MustCompile(`(?i)error|refused|returned|invalid|timed out|unauthorized|forbidden|not found`)
+	prefixRe    = regexp.MustCompile(`^\[[^\]]*\]\s*`)
 )
 
 type stream struct {
 	video, audio  string
 	width, height int
 	fps           float64
+	langs         []string // language tags of the audio tracks
 }
 
 // Run plays the stream for `measure` after its first byte and rates it.
@@ -152,8 +158,13 @@ func Run(ctx context.Context, ffmpegPath, url, userAgent string, measure time.Du
 					if f := fpsRe.FindStringSubmatch(line); f != nil {
 						s.fps, _ = strconv.ParseFloat(f[1], 64)
 					}
-				} else if m := audioRe.FindStringSubmatch(line); m != nil && s.audio == "" {
-					s.audio = m[1]
+				} else if m := audioRe.FindStringSubmatch(line); m != nil {
+					if s.audio == "" {
+						s.audio = m[1]
+					}
+					if l := trackLangRe.FindStringSubmatch(line); l != nil {
+						s.langs = append(s.langs, l[1])
+					}
 				}
 			default:
 				if glitchRe.MatchString(line) && !firstByte.IsZero() {
@@ -235,6 +246,10 @@ func Run(ctx context.Context, ffmpegPath, url, userAgent string, measure time.Du
 		StartupMs: int(firstByte.Sub(started).Milliseconds()), Stalls: stalls, Errors: glitches,
 		Seconds: math.Round(wall*10) / 10,
 	}
+	// Every track the source offers, not only the one relayed.
+	if r.Languages = lang.Normalize(in.langs); len(r.Languages) == 0 {
+		r.Languages = lang.Normalize(out.langs)
+	}
 	media := float64(mediaUs) / 1e6
 	if media > 1 {
 		r.BitrateKbps = int(float64(bytes) * 8 / media / 1000)
@@ -247,6 +262,9 @@ func Run(ctx context.Context, ffmpegPath, url, userAgent string, measure time.Du
 	rate(&r, early)
 	return r
 }
+
+// Failed is the result of a stream that could not even be opened.
+func Failed(msg string) Result { return dead(msg) }
 
 func dead(msg string) Result {
 	return Result{Error: msg, Verdict: Dead, Notes: []string{msg}}

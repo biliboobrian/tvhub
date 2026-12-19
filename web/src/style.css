@@ -129,8 +129,16 @@ input:disabled { opacity: .5; }
 .table td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 .table tbody tr:last-child td { border-bottom: 0; }
 .table tbody tr:hover { background: var(--panel-2); }
-.table tr.off td:not(.actions) { opacity: .5; }
+.table tr.off td:not(.actions):not(.group-cell) { opacity: .5; }
 .table tr.selected { background: rgba(91, 140, 255, .1); }
+.channel-group .group-cell { vertical-align: top; }
+/* One block per channel name: a full-width rule between names, a discreet
+   dashed one between the qualities of a name. */
+.table tbody.channel-group { border-top: 2px solid #46516a; }
+.table tbody.channel-group td { border-bottom: 0; }
+.table tbody.channel-group tr + tr td { border-top: 1px dashed var(--line); }
+.table tbody.channel-group .group-cell { background: var(--panel-2); }
+.table tbody.channel-group:hover .group-cell { background: #252c3a; }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .table .check { width: 36px; }
 .table .logo { width: 56px; }
@@ -150,7 +158,9 @@ input:disabled { opacity: .5; }
 .selection-bar .join select { border-radius: 6px 0 0 6px; border-right: 0; max-width: 220px; }
 .selection-bar .join .btn { border-radius: 0 6px 6px 0; }
 
-.pager { display: flex; justify-content: center; align-items: center; gap: 16px; margin-top: 16px; color: var(--muted); }
+.pager { display: flex; justify-content: center; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; color: var(--muted); }
+.pager label { display: inline-flex; align-items: center; gap: 6px; }
+.pager input[type='number'] { width: 84px; }
 
 /* ---- modals ---- */
 .backdrop {
@@ -194,6 +204,8 @@ input:disabled { opacity: .5; }
 .activity-row { display: flex; align-items: center; gap: 12px; min-width: 0; white-space: nowrap; }
 .activity-row .progress { width: 160px; flex: none; }
 .activity-row .ellipsis { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.activity-row .ellipsis.wide { max-width: none; flex: 1; min-width: 0; }
+.activity { max-height: 30vh; overflow-y: auto; }
 .spinner {
   width: 12px; height: 12px; flex: none; border-radius: 50%;
   border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 1s linear infinite;
@@ -266,3 +278,15 @@ button.badge:hover { filter: brightness(1.25); }
 .testbar label.check { color: var(--text); }
 .row h3 { margin: 16px 0 0; }
 .source-test { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 0 8px 32px; border-bottom: 1px solid var(--line); }
+
+/* per-column filters of the stream list */
+.table tr.filters th { padding-top: 4px; padding-bottom: 8px; vertical-align: top; text-transform: none; letter-spacing: 0; font-weight: 400; }
+.table tr.filters select, .table tr.filters input { display: block; width: 100%; min-width: 84px; max-width: 220px; }
+.table tr.filters select + select, .table tr.filters input + select { margin-top: 4px; }
+.table thead tr:has(+ tr.filters) th { border-bottom: 0; padding-bottom: 4px; }
+.profile { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; align-items: center; }
+
+/* Test details never take more than three lines of a row; the rest is in the tooltip. */
+.clamp2, .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.clamp2 { -webkit-line-clamp: 2; line-clamp: 2; }
+.clamp3 { -webkit-line-clamp: 3; line-clamp: 3; }

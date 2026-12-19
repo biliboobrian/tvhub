@@ -1,13 +1,14 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, attempt, notify, play } from '../api.js'
-import { VERDICTS, codecs, mbps, quality, summary, when } from '../tests.js'
+import { QUALITIES, VERDICTS, codecs, langLabel, mbps, profileLabel, quality, summary, when } from '../tests.js'
 
 const props = defineProps({ playlist: Object })
 const emit = defineEmits(['back'])
 
 const ALL = '\u0000all'
-const PAGE = 100
+const PAGE_SIZES = [50, 100, 200, 500]
+const pageSize = ref(100)
 
 const items = ref([])
 const total = ref(0)
@@ -16,6 +17,10 @@ const channels = ref([])
 const q = ref('')
 const group = ref(ALL)
 const verdict = ref('')
+const lang = ref(ALL)
+const languages = ref([]) // [{ lang, count }], '' = unknown
+// Filters on what the tests measured, and on what is already imported.
+const measures = reactive({ quality: '', codec: '', bitrate: '', stability: '', imported: '' })
 const page = ref(0)
 const selected = reactive(new Set()) // entry ids, kept across pages and filters
 const target = ref('') // channel receiving the sources
@@ -27,7 +32,7 @@ const job = ref(null) // current or last test run
 const totals = ref({}) // verdict -> number of entries, whole playlist
 let poll = null
 
-const pages = computed(() => Math.max(1, Math.ceil(total.value / PAGE)))
+const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const pageAllSelected = computed(() => items.value.length > 0 && items.value.every((e) => selected.has(e.id)))
 const tested = computed(() => Object.entries(totals.value).reduce((n, [k, v]) => (k === 'untested' ? n : n + v), 0))
 
@@ -54,12 +59,30 @@ function filterParams(extra = {}) {
   if (q.value.trim()) p.set('q', q.value.trim())
   if (group.value !== ALL) p.set('group', group.value)
   if (verdict.value) p.set('verdict', verdict.value)
+  if (lang.value !== ALL) p.set('lang', lang.value)
+  for (const [k, v] of Object.entries(measures)) if (v) p.set(k, v)
   return p
+}
+
+/** Filters the test endpoint cannot apply by itself. */
+const advanced = computed(() => lang.value !== ALL || Object.values(measures).some(Boolean))
+const filtered = computed(() => advanced.value || q.value.trim() !== '' || group.value !== ALL || verdict.value !== '')
+
+function resetFilters() {
+  q.value = ''
+  group.value = ALL
+  verdict.value = ''
+  lang.value = ALL
+  Object.assign(measures, { quality: '', codec: '', bitrate: '', stability: '', imported: '' })
+}
+
+async function loadLanguages() {
+  languages.value = (await attempt(() => api.get(`/api/playlists/${props.playlist.id}/languages`))) || languages.value
 }
 
 async function load() {
   const res = await attempt(() =>
-    api.get(`/api/playlists/${props.playlist.id}/entries?${filterParams({ limit: PAGE, offset: page.value * PAGE })}`),
+    api.get(`/api/playlists/${props.playlist.id}/entries?${filterParams({ limit: pageSize.value, offset: page.value * pageSize.value })}`),
   )
   if (res) {
     items.value = res.items
@@ -75,11 +98,26 @@ watch(q, () => {
     load()
   }, 250)
 })
-watch([group, verdict], () => {
+watch([group, verdict, lang, measures], () => {
   page.value = 0
   load()
 })
 watch(page, load)
+watch(pageSize, () => (page.value === 0 ? load() : (page.value = 0)))
+
+function goToPage(event) {
+  const n = Math.round(Number(event.target.value))
+  if (n >= 1) page.value = Math.min(n, pages.value) - 1
+  event.target.value = page.value + 1
+}
+
+// Untested streams cannot become sources: remember which of the streams
+// seen so far lack a test, to say so before the server refuses.
+const untestedIds = reactive(new Set())
+watch(items, (list) => {
+  for (const e of list) e.test ? untestedIds.delete(e.id) : untestedIds.add(e.id)
+})
+const untestedSelected = computed(() => [...selected].filter((id) => untestedIds.has(id)).length)
 
 function toggle(e) {
   selected.has(e.id) ? selected.delete(e.id) : selected.add(e.id)
@@ -105,6 +143,7 @@ async function loadTest() {
     job.value = res.job
     totals.value = res.totals
     if (progressed || (wasRunning && !res.job?.running)) load()
+    if (wasRunning && !res.job?.running) loadLanguages() // tests read the language of the audio tracks
     if (wasRunning && res.job && !res.job.running) {
       notify(res.job.cancelled ? 'Test interrompu' : `Test terminé : ${res.job.counts.good || 0} bon(s) flux sur ${res.job.total}`)
       if (res.job.limit < res.job.parallel) notify(`Votre fournisseur n’accepte que ${res.job.limit} connexion(s) à la fois : utilisez ${res.job.limit} en parallèle la prochaine fois`)
@@ -115,12 +154,21 @@ async function loadTest() {
   }
 }
 
-async function startTest(scope) {
+/** Tests the selection, the streams shown by the filters, or one stream. */
+async function startTest(scope, entry = null) {
   const body = { parallel: Number(test.parallel) || 3, seconds: Number(test.seconds) || 10 }
   let count
-  if (scope === 'selection') {
+  if (scope === 'entry') {
+    body.entry_ids = [entry.id]
+    count = body.parallel = 1
+  } else if (scope === 'selection') {
     body.entry_ids = [...selected]
     count = selected.size
+  } else if (advanced.value) {
+    const ids = await attempt(() => api.get(`/api/playlists/${props.playlist.id}/entry-ids?${filterParams()}`))
+    if (!ids?.length) return
+    body.entry_ids = ids
+    count = ids.length
   } else {
     if (q.value.trim()) body.q = q.value.trim()
     if (group.value !== ALL) body.group = group.value
@@ -131,7 +179,7 @@ async function startTest(scope) {
   const started = await attempt(() => api.post(`/api/playlists/${props.playlist.id}/test`, body))
   if (started) {
     job.value = started
-    notify(`Test de ${started.total.toLocaleString('fr-FR')} flux lancé`)
+    notify(scope === 'entry' ? `Test de « ${entry.name} » lancé` : `Test de ${started.total.toLocaleString('fr-FR')} flux lancé`)
   }
 }
 
@@ -185,13 +233,20 @@ function createMerged() {
   const first = items.value.find((e) => selected.has(e.id))
   const name = prompt(`Nom de la chaîne qui regroupera ces ${selected.size} sources :`, first?.name || '')
   if (name === null) return
-  runImport({ mode: 'merge', name }, () => `Chaîne créée avec ${selected.size} source(s)`)
+  const n = selected.size
+  runImport({ mode: 'merge', name }, (count) =>
+    count > 1 ? `${count} chaînes créées pour ${n} source(s) : une par jeu de caractéristiques` : `Chaîne créée avec ${n} source(s)`,
+  )
 }
 
 function appendTo() {
   const n = selected.size
   const channel = channels.value.find((c) => c.id === target.value)
-  runImport({ mode: 'append', channel_id: target.value }, () => `${n} source(s) ajoutée(s) à « ${channel?.name} »`)
+  runImport({ mode: 'append', channel_id: target.value }, (count) =>
+    count > 1
+      ? `${n} source(s) réparties sur ${count} chaînes « ${channel?.name} » : les flux aux caractéristiques différentes ont leur propre chaîne`
+      : `${n} source(s) ajoutée(s) à « ${channel?.name} »`,
+  )
 }
 
 /** Creates the channel of a quality that does not exist yet, from one stream. */
@@ -227,6 +282,7 @@ onMounted(async () => {
   load()
   loadTest()
   poll = setInterval(loadTest, 2000)
+  loadLanguages()
   groups.value = (await attempt(() => api.get(`/api/playlists/${props.playlist.id}/groups`))) || []
   reloadChannels()
 })
@@ -238,16 +294,8 @@ onBeforeUnmount(() => clearInterval(poll))
     <div class="section-head">
       <button class="btn" @click="emit('back')">← Playlists</button>
       <h1>{{ playlist.name }} <span class="count">{{ total.toLocaleString('fr-FR') }}</span></h1>
-      <input v-model="q" type="search" placeholder="Rechercher un flux" aria-label="Rechercher un flux" />
-      <select v-model="group" aria-label="Groupe">
-        <option :value="ALL">Tous les groupes</option>
-        <option v-for="g in groups" :key="g.group" :value="g.group">{{ g.group || '(sans groupe)' }} — {{ g.count }}</option>
-      </select>
-      <select v-model="verdict" aria-label="Résultat du test">
-        <option value="">Tous les résultats de test</option>
-        <option v-for="(v, key) in VERDICTS" :key="key" :value="key">{{ v.label }} — {{ totals[key] || 0 }}</option>
-        <option value="untested">Non testés — {{ totals.untested || 0 }}</option>
-      </select>
+      <span class="spacer"></span>
+      <button v-if="filtered" class="btn" @click="resetFilters">Effacer les filtres</button>
     </div>
 
     <!-- stream tests -->
@@ -300,6 +348,13 @@ onBeforeUnmount(() => clearInterval(poll))
     <div class="selection-bar" :class="{ active: selected.size }">
       <template v-if="selected.size">
         <strong>{{ selected.size }} flux sélectionné{{ selected.size > 1 ? 's' : '' }}</strong>
+        <button class="btn" :class="{ primary: untestedSelected }" :disabled="job?.running" :title="job?.running ? 'Un test est déjà en cours' : 'Débit réel, qualité et stabilité des flux cochés'" @click="startTest('selection')">
+          Tester la stabilité
+        </button>
+        <span v-if="untestedSelected" class="muted small">
+          {{ untestedSelected }} flux non testé{{ untestedSelected > 1 ? 's' : '' }} : testez-les avant de les ajouter à une chaîne.
+        </span>
+        <template v-else>
         <button class="btn primary" :disabled="busy" @click="createSeparate">
           {{ selected.size > 1 ? `Créer ${selected.size} chaînes` : 'Créer la chaîne' }}
         </button>
@@ -309,15 +364,16 @@ onBeforeUnmount(() => clearInterval(poll))
         <span class="join">
           <select v-model="target" aria-label="Chaîne existante">
             <option value="" disabled>Ajouter à une chaîne…</option>
-            <option v-for="c in channels" :key="c.id" :value="c.id">{{ c.number }} · {{ c.name }}</option>
+            <option v-for="c in channels" :key="c.id" :value="c.id">{{ c.number ? `${c.number} · ` : '' }}{{ c.name }}{{ profileLabel(c) ? ` — ${profileLabel(c)}` : '' }}</option>
           </select>
           <button class="btn" :disabled="busy || target === ''" @click="appendTo">Ajouter comme source</button>
         </span>
+        </template>
         <span class="spacer"></span>
         <button class="btn ghost" @click="selected.clear()">Tout désélectionner</button>
       </template>
       <template v-else>
-        <span class="muted">Cochez des flux pour en faire des chaînes, ou pour les ajouter comme sources à une chaîne existante.</span>
+        <span class="muted">Cochez des flux pour les tester, puis pour en faire des chaînes ou les ajouter comme sources à une chaîne existante.</span>
         <span class="spacer"></span>
       </template>
       <button v-if="total > items.length && total <= 5000" class="btn ghost" @click="selectAllResults">
@@ -331,6 +387,7 @@ onBeforeUnmount(() => clearInterval(poll))
           <th class="check"><input type="checkbox" :checked="pageAllSelected" aria-label="Sélectionner la page" @change="togglePage" /></th>
           <th></th>
           <th>Nom</th>
+          <th>Langue</th>
           <th>Test</th>
           <th>Qualité</th>
           <th class="num">Débit réel</th>
@@ -338,14 +395,81 @@ onBeforeUnmount(() => clearInterval(poll))
           <th>Chaîne correspondante</th>
           <th></th>
         </tr>
+        <tr class="filters">
+          <th></th>
+          <th></th>
+          <th>
+            <input v-model="q" type="search" placeholder="Rechercher un nom" aria-label="Filtrer par nom" />
+            <select v-model="group" aria-label="Filtrer par groupe">
+              <option :value="ALL">Tous les groupes</option>
+              <option v-for="g in groups" :key="g.group" :value="g.group">{{ g.group || '(sans groupe)' }} — {{ g.count }}</option>
+            </select>
+          </th>
+          <th>
+            <select v-model="lang" aria-label="Filtrer par langue">
+              <option :value="ALL">Toutes</option>
+              <option v-for="l in languages" :key="l.lang" :value="l.lang">{{ l.lang ? `${l.lang} · ${langLabel(l.lang)}` : 'Inconnue' }} — {{ l.count }}</option>
+            </select>
+          </th>
+          <th>
+            <select v-model="verdict" aria-label="Filtrer par résultat du test">
+              <option value="">Tous</option>
+              <option v-for="(v, key) in VERDICTS" :key="key" :value="key">{{ v.label }} — {{ totals[key] || 0 }}</option>
+              <option value="untested">Non testés — {{ totals.untested || 0 }}</option>
+            </select>
+          </th>
+          <th>
+            <select v-model="measures.quality" aria-label="Filtrer par qualité">
+              <option value="">Toutes</option>
+              <option v-for="ql in QUALITIES" :key="ql" :value="ql">{{ ql }}</option>
+            </select>
+            <select v-model="measures.codec" aria-label="Filtrer par codec vidéo">
+              <option value="">Tous les codecs</option>
+              <option value="h264">H264</option>
+              <option value="hevc">HEVC</option>
+              <option value="mpeg2">MPEG-2</option>
+              <option value="av1">AV1</option>
+            </select>
+          </th>
+          <th>
+            <select v-model="measures.bitrate" aria-label="Filtrer par débit">
+              <option value="">Tous</option>
+              <option value="ok">Correct</option>
+              <option value="low">Un peu faible</option>
+              <option value="very_low">Trop faible</option>
+            </select>
+          </th>
+          <th>
+            <select v-model="measures.stability" aria-label="Filtrer par stabilité">
+              <option value="">Toutes</option>
+              <option value="stable">Stable</option>
+              <option value="unstable">Instable</option>
+            </select>
+          </th>
+          <th>
+            <select v-model="measures.imported" aria-label="Filtrer par utilisation">
+              <option value="">Tous</option>
+              <option value="no">Pas encore dans une chaîne</option>
+              <option value="yes">Déjà source d’une chaîne</option>
+              <option value="known">Chaîne présente dans l’onglet Chaînes</option>
+              <option value="unknown">Chaîne absente de l’onglet Chaînes</option>
+            </select>
+          </th>
+          <th></th>
+        </tr>
       </thead>
       <tbody>
         <tr v-for="e in items" :key="e.id" :class="{ selected: selected.has(e.id) }" @click="toggle(e)">
           <td class="check"><input type="checkbox" :checked="selected.has(e.id)" :aria-label="`Sélectionner ${e.name}`" @click.stop @change="toggle(e)" /></td>
-          <td class="logo"><img v-if="e.logo" :src="e.logo" alt="" loading="lazy" referrerpolicy="no-referrer" /></td>
+          <td class="logo"><img v-if="/^https?:\/\//.test(e.logo)" :key="e.logo" :src="e.logo" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.style.visibility = 'hidden'" /></td>
           <td :title="e.url">
             <strong>{{ e.name }}</strong>
             <div class="muted small">{{ e.group }}</div>
+          </td>
+          <td>
+            <span v-if="e.lang" class="badge" :title="langLabel(e.lang)">{{ e.lang }}</span>
+            <span v-else class="muted small">—</span>
+            <div v-if="e.test?.languages?.length" class="muted small" title="Langues des pistes audio vues par le test">audio : {{ e.test.languages.join(', ') }}</div>
           </td>
 
           <template v-if="e.test">
@@ -369,31 +493,37 @@ onBeforeUnmount(() => clearInterval(poll))
               </td>
               <td class="notes">
                 <span :class="e.test.stable ? 'ok-text' : 'error-text'">{{ e.test.stable ? 'Stable' : 'Instable' }}</span>
-                <div v-for="n in e.test.notes" :key="n" class="muted small">{{ n }}</div>
+                <div v-if="e.test.notes?.length" class="muted small clamp2" :title="e.test.notes.join('\n')">{{ e.test.notes.join(' · ') }}</div>
               </td>
             </template>
-            <td v-else colspan="3" class="notes error-text small">{{ e.test.error }}</td>
+            <td v-else colspan="3" class="notes error-text small"><div class="clamp3" :title="e.test.error">{{ e.test.error }}</div></td>
           </template>
           <td v-else colspan="4" class="muted small">Non testé</td>
 
           <td>
-            <template v-if="e.match?.create">
+            <span v-if="!e.test" class="muted small">à tester avant de l’ajouter</span>
+            <template v-else-if="e.match?.create">
               <span class="muted">à créer :</span> {{ e.match.create }}
-              <div class="muted small">« {{ e.match.sibling }} » existe dans une autre qualité</div>
+              <div class="muted small">{{ e.match.profile }}</div>
+              <div class="muted small">« {{ e.match.sibling }} » existe avec d’autres caractéristiques</div>
             </template>
             <template v-else-if="e.match">
               {{ e.match.channel_name }}
+              <div v-if="e.match.channel_profile" class="muted small">{{ e.match.channel_profile }}</div>
               <div v-if="e.match.already" class="muted small">déjà une de ses sources</div>
               <div v-else-if="e.test?.verdict === 'good'" class="ok-text small">bonne source à ajouter</div>
               <div v-else-if="e.test && e.test.verdict !== 'fair'" class="error-text small">à éviter</div>
             </template>
+            <span v-else-if="!e.test" class="muted small">à tester avant de l’ajouter</span>
             <span v-else class="muted small">aucune — sera créée à l’import</span>
           </td>
           <td class="actions">
-            <button v-if="e.match?.create" class="btn" :class="{ primary: e.test?.verdict === 'good' }" @click.stop="createVariant(e)">Créer la chaîne</button>
+            <button v-if="!e.test" class="btn primary" :disabled="job?.running" :title="job?.running ? 'Un test est déjà en cours' : 'Mesurer le débit réel, la qualité et la stabilité de ce flux'" @click.stop="startTest('entry', e)">Tester</button>
+            <button v-else-if="e.match?.create" class="btn" :class="{ primary: e.test?.verdict === 'good' }" @click.stop="createVariant(e)">Créer la chaîne</button>
             <button v-else-if="e.match && !e.match.already" class="btn" :class="{ primary: e.test?.verdict === 'good' }" @click.stop="addToMatch(e)">
               Ajouter à la chaîne
             </button>
+            <button v-if="e.test" class="btn" :disabled="job?.running" :title="job?.running ? 'Un test est déjà en cours' : 'Mesurer le débit réel, la qualité et la stabilité de ce flux'" @click.stop="startTest('entry', e)">Tester</button>
             <button class="btn" @click.stop="play(e.name, `/api/preview/${e.id}`)">Aperçu</button>
           </td>
         </tr>
@@ -422,10 +552,18 @@ onBeforeUnmount(() => clearInterval(poll))
       </div>
     </div>
 
-    <div v-if="pages > 1" class="pager">
+    <div v-if="total > PAGE_SIZES[0]" class="pager">
+      <button class="btn" :disabled="page === 0" title="Première page" @click="page = 0">«</button>
       <button class="btn" :disabled="page === 0" @click="page--">← Précédent</button>
-      <span>Page {{ page + 1 }} / {{ pages }}</span>
+      <label>Page <input :key="page" type="number" min="1" :max="pages" :value="page + 1" aria-label="Aller à la page" @change="goToPage" /> / {{ pages.toLocaleString('fr-FR') }}</label>
       <button class="btn" :disabled="page >= pages - 1" @click="page++">Suivant →</button>
+      <button class="btn" :disabled="page >= pages - 1" title="Dernière page" @click="page = pages - 1">»</button>
+      <label>
+        <select v-model.number="pageSize" aria-label="Flux par page">
+          <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }} par page</option>
+        </select>
+      </label>
+      <span class="small">{{ total.toLocaleString('fr-FR') }} flux</span>
     </div>
   </section>
 </template>

@@ -1,13 +1,13 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { api, attempt, notify } from '../api.js'
-import { CODECS, QUALITIES, VERDICTS, summary, when } from '../tests.js'
+import { BITRATES, CODECS, FRAME_RATES, LANGS, QUALITIES, VERDICTS, bitrateLabel, summary, when } from '../tests.js'
 
 const props = defineProps({ channelId: { type: Number, default: null } })
 const emit = defineEmits(['close'])
 
 const id = ref(props.channelId)
-const form = reactive({ name: '', number: 0, logo: '', group: '', tvg_id: '', enabled: true, quality: '', codec: '' })
+const form = reactive({ name: '', position: 0, logo: '', group: '', tvg_id: '', enabled: true, quality: '', codec: '', fps: 0, bitrate: '', lang: '' })
 const sources = ref([])
 const added = reactive({ label: '', url: '' })
 const saving = ref(false)
@@ -28,9 +28,9 @@ function searchGuide(q) {
 function apply(channel) {
   id.value = channel.id
   Object.assign(form, {
-    name: channel.name, number: channel.number, logo: channel.logo,
+    name: channel.name, position: channel.position, logo: channel.logo,
     group: channel.group, tvg_id: channel.tvg_id, enabled: channel.enabled,
-    quality: channel.quality, codec: channel.codec,
+    quality: channel.quality, codec: channel.codec, fps: channel.fps, bitrate: channel.bitrate, lang: channel.lang,
   })
   sources.value = channel.sources.map((s) => ({ ...s }))
 }
@@ -44,7 +44,7 @@ onMounted(async () => {
 
 async function save() {
   saving.value = true
-  const body = { ...form, number: Number(form.number) || 0 }
+  const body = { ...form, position: Number(form.position) || 0, fps: Number(form.fps) || 0 }
   const creating = id.value == null
   const channel = await attempt(() => (creating ? api.post('/api/channels', body) : api.put(`/api/channels/${id.value}`, body)))
   saving.value = false
@@ -93,9 +93,9 @@ async function addSource() {
 
       <form class="grid" @submit.prevent="save">
         <label class="span2">Nom <input v-model.trim="form.name" required autofocus /></label>
-        <label>Numéro <input v-model="form.number" type="number" min="0" /></label>
+        <label title="Place de ce nom de chaîne dans la liste, partagée par toutes les chaînes du même nom. Le numéro à quatre chiffres en découle : il ne compte que les chaînes publiées dans le M3U.">Rang dans la liste <input v-model="form.position" type="number" min="0" placeholder="en dernier" /></label>
         <label>Groupe <input v-model.trim="form.group" /></label>
-        <label class="span2">Logo (URL) <input v-model.trim="form.logo" type="url" placeholder="https://…" /></label>
+        <label class="span2">Logo (URL) — laissé vide, il est repris du guide TV <input v-model.trim="form.logo" type="url" placeholder="https://…" /></label>
         <label class="span2">
           Identifiant du guide TV (tvg-id) — rempli automatiquement quand le nom est reconnu
           <input v-model.trim="form.tvg_id" list="guide-channels" placeholder="Tapez le nom de la chaîne pour chercher dans les guides" @input="searchGuide(form.tvg_id)" @focus="searchGuide(form.tvg_id || form.name)" />
@@ -104,21 +104,44 @@ async function addSource() {
           </datalist>
         </label>
         <label>
-          Qualité verrouillée
+          Format
           <select v-model="form.quality">
             <option value="">Automatique (au premier test d’une source)</option>
             <option v-for="q in QUALITIES" :key="q" :value="q">{{ q }}</option>
           </select>
         </label>
         <label>
-          Codec verrouillé
+          Codec
           <select v-model="form.codec" :disabled="!form.quality">
             <option v-if="!form.quality" value="">—</option>
             <option v-for="c in CODECS" :key="c" :value="c">{{ c.toUpperCase() }}</option>
           </select>
         </label>
+        <label>
+          Images par seconde
+          <select v-model.number="form.fps" :disabled="!form.quality">
+            <option :value="0">—</option>
+            <option v-for="f in FRAME_RATES" :key="f" :value="f">{{ f }} i/s</option>
+            <option v-if="form.fps && !FRAME_RATES.includes(form.fps)" :value="form.fps">{{ form.fps }} i/s</option>
+          </select>
+        </label>
+        <label>
+          Débit
+          <select v-model="form.bitrate" :disabled="!form.quality">
+            <option value="">—</option>
+            <option v-for="b in BITRATES" :key="b" :value="b">{{ bitrateLabel(b) }}</option>
+          </select>
+        </label>
+        <label class="span2">
+          Langue
+          <select v-model="form.lang" :disabled="!form.quality">
+            <option value="">Inconnue</option>
+            <option v-for="(label, code) in LANGS" :key="code" :value="code">{{ code }} · {{ label }}</option>
+            <option v-if="form.lang && !LANGS[form.lang]" :value="form.lang">{{ form.lang }}</option>
+          </select>
+        </label>
         <p class="muted small span2">
-          Une chaîne ne mélange jamais plusieurs qualités ou codecs : seules les sources de ce profil sont lues, et le nom de la chaîne se termine par la qualité mesurée. Changer le profil renomme la chaîne.
+          Le nom reste épuré (« TF1 ») : ce sont ces caractéristiques qui distinguent deux chaînes de même nom. Une chaîne ne contient que des flux qui les ont toutes ; un flux qui diffère va dans la chaîne du même nom qui lui correspond, créée au besoin. En « Automatique », elles sont fixées au premier test d’une source.
         </p>
         <label class="check span2"><input v-model="form.enabled" type="checkbox" /> Publier cette chaîne dans le M3U</label>
         <div class="span2 right">
@@ -155,6 +178,7 @@ async function addSource() {
             <span :class="s.test.ok ? 'muted' : 'error-text'">{{ summary(s.test) }}</span>
             <span class="muted">— testé le {{ when(s.tested_at) }}</span>
             <strong v-if="s.mismatch" class="error-text">Hors profil ({{ s.profile }}) : jamais lue sur cette chaîne</strong>
+            <span v-else-if="s.differs" class="warn-text">Caractéristiques différentes ({{ s.profile }}) : changera de chaîne à son prochain test</span>
           </template>
           <span v-else class="muted">Jamais testée</span>
         </div>

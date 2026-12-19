@@ -29,6 +29,8 @@ const (
 func (s *Server) Background(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	s.loadLogos(ctx)
+	s.syncLogos()
 	s.refreshGuides(ctx)
 	for {
 		select {
@@ -36,6 +38,9 @@ func (s *Server) Background(ctx context.Context) {
 			return
 		case <-tick.C:
 			s.RefreshDue(ctx)
+			if s.loadLogos(ctx) { // weekly
+				s.syncLogos()
+			}
 		case <-s.epgKick:
 			// Let a burst of changes (e.g. a bulk import) settle first.
 			select {
@@ -54,6 +59,7 @@ func (s *Server) guidesChanged() {
 	if _, err := s.store.AutoMatchEPG(); err != nil {
 		log.Printf("guide: %v", err)
 	}
+	s.syncLogos()
 	select {
 	case s.epgKick <- struct{}{}:
 	default:
@@ -133,6 +139,7 @@ func (s *Server) refreshGuide(ctx context.Context, src store.EPGSource) (err err
 	if err != nil {
 		return err
 	}
+	s.syncLogos()
 	wanted, err := s.store.WantedEPGIDs()
 	if err != nil {
 		return err

@@ -27,6 +27,9 @@ type Config struct {
 	StallTimeout      time.Duration // a source that sends nothing for this long is abandoned
 	BufferTime        time.Duration // delay kept between a source and the viewers, the failover margin
 	SwitchAfter       time.Duration // silence after which a blocked source is replaced
+	ReconnectTimeout  time.Duration // how long a stream that was playing keeps trying to come back
+
+	LogoCatalog string // "off" disables the public catalogue of channel logos
 
 	EPGRefresh time.Duration // how often programme guides are downloaded again
 	EPGDays    time.Duration // how far ahead programmes are kept
@@ -49,6 +52,8 @@ func Load() Config {
 		StallTimeout:      time.Duration(envFloat("STALL_TIMEOUT_SECONDS", 20) * float64(time.Second)),
 		BufferTime:        time.Duration(envFloat("BUFFER_SECONDS", 3) * float64(time.Second)),
 		SwitchAfter:       time.Duration(envFloat("SWITCH_AFTER_SECONDS", 1) * float64(time.Second)),
+		ReconnectTimeout:  time.Duration(envFloat("RECONNECT_SECONDS", 120) * float64(time.Second)),
+		LogoCatalog:       strings.ToLower(env("LOGO_CATALOG", "on")),
 		EPGRefresh:        time.Duration(max(envFloat("EPG_REFRESH_HOURS", 12), 1) * float64(time.Hour)),
 		EPGDays:           time.Duration(max(envFloat("EPG_DAYS", 7), 1) * 24 * float64(time.Hour)),
 	}

@@ -3,24 +3,30 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, attempt, notify, ui } from '../api.js'
 import EntryBrowser from './EntryBrowser.vue'
 
+// 'm3u' lists the M3U playlists, 'stalker' the Stalker portals: both are
+// browsed, tested and imported the same way.
+const props = defineProps({ kind: { type: String, default: 'm3u' } })
+const stalker = computed(() => props.kind === 'stalker')
+const mine = (list) => list.filter((p) => (p.kind || 'm3u') === props.kind)
+
 const playlists = ref([])
 const loaded = ref(false)
 const browsing = ref(null)
 const busy = ref(null) // id being refreshed, or 'form'
 const progress = ref('') // "2 / 5" while several playlists are being added
 
-const form = reactive({ open: false, id: null, name: '', url: '', refresh_hours: 0, content: '', fileName: '', files: [], test: true, parallel: 3, seconds: 10, autoAdd: false, min: 'good', sort: true })
+const form = reactive({ open: false, id: null, name: '', url: '', mac: '', only_known: false, refresh_hours: 0, content: '', fileName: '', files: [], test: false, parallel: 3, seconds: 10, autoAdd: false, min: 'good', sort: true })
 
 async function load() {
   const list = await attempt(() => api.get('/api/playlists'))
-  if (list) playlists.value = list
+  if (list) playlists.value = mine(list)
   loaded.value = true
 }
 
 /** Background refresh: must not raise an error toast every few seconds. */
 async function reload() {
   try {
-    playlists.value = await api.get('/api/playlists')
+    playlists.value = mine(await api.get('/api/playlists'))
   } catch {
     /* transient: keep what is shown */
   }
@@ -40,8 +46,8 @@ const jobOf = (p) => ui.activity.find((a) => a.kind === 'test' && a.playlist_id 
 
 function openForm(p = null) {
   Object.assign(form, {
-    open: true, id: p?.id ?? null, name: p?.name ?? '', url: p?.url ?? '',
-    refresh_hours: p?.refresh_hours ?? 0, content: '', fileName: '', files: [],
+    open: true, id: p?.id ?? null, name: p?.name ?? '', url: p?.url ?? '', mac: p?.mac ?? '',
+    only_known: p?.only_known ?? false, refresh_hours: p?.refresh_hours ?? 0, content: '', fileName: '', files: [],
   })
 }
 
@@ -56,7 +62,7 @@ async function pickFile(e) {
 }
 
 /** The URLs typed in the form: one per line when adding. */
-const urls = computed(() => (form.id == null ? form.url.split(/\s+/).filter(Boolean) : [form.url].filter(Boolean)))
+const urls = computed(() => (form.id == null && !stalker.value ? form.url.split(/\s+/).filter(Boolean) : [form.url].filter(Boolean)))
 /** How many playlists the form is about to create. */
 const count = computed(() => (form.id == null ? urls.value.length + form.files.length : 1))
 
@@ -71,7 +77,7 @@ function nameFromUrl(u) {
 async function submit() {
   if (form.id != null) return save()
   if (!count.value) {
-    notify('Indiquez au moins une URL ou choisissez un fichier M3U', 'error')
+    notify(stalker.value ? 'Indiquez l’URL du portail' : 'Indiquez au moins une URL ou choisissez un fichier M3U', 'error')
     return
   }
   // One playlist per URL and per file. The name typed is used as is for a
@@ -97,7 +103,7 @@ async function submit() {
     progress.value = `${i + 1} / ${items.length}`
     const name = items.length === 1 ? form.name || it.label : unique(form.name ? `${form.name} – ${it.label}` : it.label)
     try {
-      const body = { name, url: it.url || '', refresh_hours: it.url ? Number(form.refresh_hours) || 0 : 0, content: it.file ? await it.file.text() : '' }
+      const body = { kind: props.kind, mac: form.mac, only_known: form.only_known, name, url: it.url || '', refresh_hours: it.url ? Number(form.refresh_hours) || 0 : 0, content: it.file ? await it.file.text() : '' }
       if (test) body.test = test
       done.push(await api.post('/api/playlists', body))
     } catch (e) {
@@ -109,7 +115,7 @@ async function submit() {
   await load()
   if (done.length) {
     const streams = done.reduce((n, p) => n + p.entry_count, 0)
-    notify(done.length === 1 ? `Playlist importée : ${streams} flux` : `${done.length} playlists importées : ${streams.toLocaleString('fr-FR')} flux`)
+    notify(done.length === 1 ? `${stalker.value ? 'Portail ajouté' : 'Playlist importée'} : ${streams.toLocaleString('fr-FR')} flux` : `${done.length} playlists importées : ${streams.toLocaleString('fr-FR')} flux`)
   }
   for (const f of failed) notify(f, 'error')
   if (!failed.length) form.open = false
@@ -119,11 +125,11 @@ async function submit() {
 
 async function save() {
   busy.value = 'form'
-  const body = { name: form.name, url: form.url, refresh_hours: Number(form.refresh_hours) || 0, content: form.content }
+  const body = { name: form.name, url: form.url, mac: form.mac, only_known: form.only_known, refresh_hours: Number(form.refresh_hours) || 0, content: form.content }
   const p = await attempt(() => api.put(`/api/playlists/${form.id}`, body))
   busy.value = null
   if (!p) return
-  notify('Playlist enregistrée')
+  notify(stalker.value ? 'Portail enregistré' : 'Playlist enregistrée')
   form.open = false
   load()
 }
@@ -137,7 +143,7 @@ async function refresh(p) {
 }
 
 async function remove(p) {
-  if (!confirm(`Supprimer la playlist « ${p.name} » ?\nLes chaînes déjà créées gardent leurs sources.`)) return
+  if (!confirm(`Supprimer ${stalker.value ? 'le portail' : 'la playlist'} « ${p.name} » ?${stalker.value ? '\nLes sources créées depuis ce portail ne pourront plus être lues.' : ''}\nLes chaînes déjà créées gardent leurs sources.`)) return
   const ok = await attempt(async () => {
     await api.del(`/api/playlists/${p.id}`)
     return true
@@ -163,13 +169,13 @@ onMounted(load)
 
   <section v-else>
     <div class="section-head">
-      <h1>Playlists M3U <span class="count" v-if="playlists.length">{{ playlists.length }}</span></h1>
-      <span class="muted">Les M3U de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.</span>
+      <h1>{{ stalker ? 'Portails Stalker' : 'Playlists M3U' }} <span class="count" v-if="playlists.length">{{ playlists.length }}</span></h1>
+      <span class="muted">{{ stalker ? 'Les portails Stalker (boîtiers MAG) de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.' : 'Les M3U de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.' }}</span>
       <span class="spacer"></span>
-      <button class="btn primary" @click="openForm()">Ajouter une playlist</button>
+      <button class="btn primary" @click="openForm()">{{ stalker ? 'Ajouter un portail' : 'Ajouter une playlist' }}</button>
     </div>
 
-    <p v-if="loaded && !playlists.length" class="empty">Aucune playlist. Ajoutez un M3U par URL ou depuis un fichier.</p>
+    <p v-if="loaded && !playlists.length" class="empty">{{ stalker ? 'Aucun portail. Ajoutez-en un avec son URL et l’adresse MAC de votre abonnement.' : 'Aucune playlist. Ajoutez un M3U par URL ou depuis un fichier.' }}</p>
 
     <table v-if="playlists.length" class="table">
       <thead>
@@ -192,7 +198,10 @@ onMounted(load)
             </div>
             <div v-if="p.last_error" class="error-text small">Échec du dernier rafraîchissement : {{ p.last_error }}</div>
           </td>
-          <td class="ellipsis muted" :title="p.url">{{ p.url || 'Fichier importé' }}</td>
+          <td class="ellipsis muted" :title="p.url">
+            {{ p.url || 'Fichier importé' }}
+            <div v-if="p.mac" class="small">MAC {{ p.mac }}</div>
+          </td>
           <td class="num">{{ p.entry_count.toLocaleString('fr-FR') }}</td>
           <td>
             <template v-if="tested(p)">
@@ -221,6 +230,7 @@ onMounted(load)
           <td>
             {{ date(p.last_refresh) }}
             <div v-if="p.refresh_hours" class="muted small">auto : toutes les {{ p.refresh_hours }} h</div>
+            <div v-if="p.only_known" class="muted small">chaînes existantes seulement</div>
           </td>
           <td class="actions">
             <button class="btn primary" @click="browsing = p">Parcourir</button>
@@ -237,7 +247,8 @@ onMounted(load)
     <div v-if="form.open" class="backdrop" @click.self="form.open = false">
       <div class="modal" role="dialog" aria-modal="true">
         <div class="modal-head">
-          <h2>{{ form.id == null ? 'Ajouter une playlist M3U' : 'Modifier la playlist' }}</h2>
+          <h2 v-if="stalker">{{ form.id == null ? 'Ajouter un portail Stalker' : 'Modifier le portail' }}</h2>
+          <h2 v-else>{{ form.id == null ? 'Ajouter une playlist M3U' : 'Modifier la playlist' }}</h2>
           <button class="btn ghost" @click="form.open = false">Fermer</button>
         </div>
         <form class="grid" @submit.prevent="submit">
@@ -245,12 +256,19 @@ onMounted(load)
             {{ count > 1 ? 'Préfixe des noms (facultatif)' : 'Nom' }}
             <input v-model.trim="form.name" :required="form.id != null" autofocus :placeholder="form.id == null ? 'Mon fournisseur (par défaut : nom du fichier ou du serveur)' : 'Mon fournisseur'" />
           </label>
-          <label v-if="form.id != null" class="span2">URL du M3U <input v-model.trim="form.url" type="url" placeholder="http://…/get.php?…&type=m3u_plus" /></label>
+          <template v-if="stalker">
+            <label class="span2">URL du portail <input v-model.trim="form.url" type="url" required placeholder="http://portail.exemple:8080/c/" /></label>
+            <label class="span2">
+              Adresse MAC
+              <input v-model.trim="form.mac" required placeholder="00:1A:79:AB:CD:EF" pattern="([0-9A-Fa-f]{2}[:\-]?){5}[0-9A-Fa-f]{2}" title="Six paires de chiffres hexadécimaux, ex. 00:1A:79:AB:CD:EF" />
+            </label>
+          </template>
+          <label v-else-if="form.id != null" class="span2">URL du M3U <input v-model.trim="form.url" type="url" placeholder="http://…/get.php?…&type=m3u_plus" /></label>
           <label v-else class="span2">
             URL des M3U (une par ligne)
             <textarea v-model="form.url" rows="3" placeholder="http://…/get.php?…&type=m3u_plus"></textarea>
           </label>
-          <label class="span2">
+          <label v-if="!stalker" class="span2">
             {{ form.id == null ? '… et/ou fichiers M3U (plusieurs possibles)' : 'Remplacer le contenu par un fichier M3U' }}
             <input type="file" :multiple="form.id == null" accept=".m3u,.m3u8,.txt,audio/x-mpegurl" @change="pickFile" />
           </label>
@@ -259,8 +277,14 @@ onMounted(load)
           </p>
           <label class="span2">
             Rafraîchissement automatique (heures, 0 = manuel)
-            <input v-model="form.refresh_hours" type="number" min="0" :disabled="!urls.length" />
+            <input v-model="form.refresh_hours" type="number" min="0" :disabled="!stalker && !urls.length" />
           </label>
+          <label class="check span2" title="Un flux est gardé si son nom, débarrassé de la qualité et de la langue, est celui d’une chaîne de l’onglet Chaînes.">
+            <input v-model="form.only_known" type="checkbox" /> Ne garder que les flux des chaînes déjà présentes
+          </label>
+          <p v-if="form.only_known" class="muted small span2">
+            {{ form.id == null ? 'Les autres flux ne seront pas importés.' : 'Appliqué au prochain rafraîchissement : les autres flux seront retirés de la liste.' }}
+          </p>
           <template v-if="form.id == null">
             <label class="check span2"><input v-model="form.test" type="checkbox" /> Tester les flux après l’import (débit réel, qualité, stabilité)</label>
             <label v-if="form.test">Tests en parallèle <input v-model="form.parallel" type="number" min="1" max="16" /></label>
@@ -279,12 +303,15 @@ onMounted(load)
               Chaque test ouvre une connexion chez votre fournisseur : ne dépassez pas le nombre de connexions simultanées de votre abonnement, sinon des flux sains seront notés « Hors service ». Le test tourne en arrière-plan et peut être arrêté.
             </p>
           </template>
-          <p class="muted small span2">
+          <p v-if="stalker" class="muted small span2">
+            Le lien de lecture est redemandé au portail à chaque ouverture d’un flux (lecture, test, bascule de source) : il n’expire donc jamais côté tvhub. Le portail voit tvhub comme le boîtier de cette adresse MAC.
+          </p>
+          <p v-else class="muted small span2">
             Au rafraîchissement, les sources créées depuis cette playlist suivent automatiquement le changement d’URL de leur flux.
           </p>
           <div class="span2 right">
             <button class="btn primary" :disabled="busy === 'form'">
-              {{ busy === 'form' ? `Chargement du M3U… ${progress}` : form.id == null ? (count > 1 ? `Importer ${count} playlists` : 'Importer') : 'Enregistrer' }}
+              {{ busy === 'form' ? (stalker ? 'Connexion au portail…' : `Chargement du M3U… ${progress}`) : form.id == null ? (count > 1 ? `Importer ${count} playlists` : 'Importer') : 'Enregistrer' }}
             </button>
           </div>
         </form>

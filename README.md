@@ -3,6 +3,7 @@
 Gestionnaire et relais de chaînes TV en direct à partir de playlists M3U.
 
 - **Importer des M3U** (par URL ou par fichier), les parcourir, rechercher, filtrer par groupe, prévisualiser un flux.
+- **Portails Stalker** (boîtiers MAG) : avec l'URL du portail et l'adresse MAC de l'abonnement, tvhub récupère les chaînes du portail ; elles se parcourent, se testent et s'importent exactement comme les flux d'un M3U.
 - **Composer ses chaînes** : chaque flux d'un M3U peut devenir une chaîne, ou être ajouté comme **source** d'une chaîne existante.
 - **Plusieurs sources par chaîne**, ordonnées : si la première ne répond pas, se coupe ou se fige, la suivante prend le relais.
 - **Un M3U de sortie** (`/playlist.m3u`) qui liste vos chaînes, à donner à VLC, Kodi, TiviMate, Jellyfin, etc.
@@ -36,16 +37,19 @@ docker run -d --name tvhub --restart unless-stopped -p 8080:8080 -v tvhub-data:/
 ## Utilisation
 
 1. **Playlists M3U → Ajouter une playlist** : collez l'URL du M3U de votre fournisseur (ou choisissez un fichier).
+   Pour un portail Stalker : **Stalker → Ajouter un portail**, avec son URL (ex. `http://portail:8080/c/`) et l'adresse MAC. Le lien de lecture d'une chaîne Stalker ne vit que quelques secondes : tvhub le redemande au portail à chaque ouverture du flux (lecture, test, bascule de source). Si le portail est supprimé de tvhub, les sources qui en viennent ne peuvent plus être lues.
+   Dans **Parcourir**, chaque colonne a son filtre (nom, groupe, langue, résultat du test, qualité, codec, débit, stabilité, déjà importé ou non). La langue vient du nom ou du groupe du flux (`FR: TF1`, groupe `GERMANY`…), sinon de la piste audio vue par le test. « Tester » sur une ligne, ou « Tester la stabilité » sur les flux cochés, lance le test à la demande.
 2. **Parcourir** la playlist, cocher des flux, puis au choix :
    - *Créer N chaînes* : une chaîne par flux coché ;
    - *Créer 1 chaîne multi-sources* : une seule chaîne, les flux cochés sont ses sources ;
    - *Ajouter comme source* à une chaîne existante.
 3. **Chaînes → Modifier** : nom, numéro, logo, groupe, ordre et activation des sources, ajout d'une source par URL.
+   Le nom d'une chaîne est épuré (`FR: TF1 FHD ✔` devient `TF1`). Ce qui distingue deux chaînes de même nom, ce sont leurs caractéristiques : format (SD, HD, FHD…), codec, images par seconde, classe de débit (0-2, 2-4, 4-8, 8-15, 15+ Mb/s) et langue. Une chaîne ne contient que des flux qui ont exactement ces caractéristiques : un flux qui diffère va dans la chaîne du même nom qui lui correspond, créée au besoin, y compris quand c'est un test ultérieur qui révèle la différence.
 4. Copier l'URL **M3U à donner à vos lecteurs** (en haut de l'interface) dans votre lecteur IPTV.
 
 ## Test des flux
 
-À l'import d'une playlist (case cochée par défaut) ou à la demande depuis **Parcourir**, tvhub lit chaque flux quelques secondes avec ffmpeg, plusieurs en parallèle, et note :
+À l'import d'une playlist (case à cocher, décochée par défaut) ou à la demande depuis **Parcourir**, tvhub lit chaque flux quelques secondes avec ffmpeg, plusieurs en parallèle, et note :
 
 | Mesure | Détail |
 |---|---|
@@ -63,15 +67,25 @@ La colonne **Chaîne correspondante** indique la chaîne existante dont le flux 
 
 Réglages : nombre de tests en parallèle (3 par défaut) et durée par flux (10 s). Chaque test ouvre une connexion chez le fournisseur, qui en limite le nombre : au-delà, il coupe les flux déjà ouverts ou refuse le nouveau. tvhub s'y adapte : un flux coupé pendant que d'autres étaient testés fait baisser le parallélisme et est retesté ; un flux refusé est retesté seul, et s'il passe, le parallélisme baisse aussi. Avec un abonnement à une connexion, les tests finissent donc un par un, et rien d'autre ne doit lire ce fournisseur pendant le test. 
 
-## Chaînes verrouillées en qualité et codec
+## Chaînes : un nom épuré, des caractéristiques qui distinguent
 
-Une chaîne ne mélange jamais plusieurs types de flux : elle a un **profil** — une qualité (`SD`, `HD`, `FHD`, `QHD`, `4K`, ou `Audio` pour une radio) et un codec vidéo (`h264`, `hevc`…) — et seules les sources de ce profil y sont lues. Un lecteur ne voit donc jamais le flux changer de nature lors d'une bascule de source.
+Le nom d'une chaîne ne porte ni qualité, ni langue, ni décoration : `FR: TF1 FHD ✔`, `TF1 HD [FR]` et `|FR| TF1` donnent tous `TF1`. Ce qui distingue deux chaînes de même nom, c'est leur **profil**, mesuré par le test des flux :
 
-- **Profil mesuré, pas déclaré** : il vient du test du flux (720p → `HD`, 1080p → `FHD`, 2160p → `4K`), jamais du nom donné par le fournisseur.
+| Caractéristique | Valeurs |
+|---|---|
+| Format | `SD`, `HD`, `FHD`, `QHD`, `4K`, ou `Audio` pour une radio |
+| Codec | `h264`, `hevc`, `mpeg2`, `av1`… |
+| Images par seconde | 24, 25, 30, 50, 60 (la valeur mesurée est arrondie à la cadence standard) |
+| Débit | classe en Mb/s : 0-2, 2-4, 4-8, 8-15, 15+ |
+| Langue | celle annoncée par le nom ou le groupe du flux, sinon celle de sa piste audio |
+
+- **Un profil par chaîne** : une chaîne ne contient que des flux qui ont exactement son profil. Il y a donc autant de chaînes « TF1 » que de profils différents parmi ses flux.
 - **Verrouillage automatique** : une chaîne sans profil prend celui de sa première source testée. Il se change à la main dans l'éditeur de chaîne.
-- **Nom selon la qualité réelle** : les marqueurs du nom (`HD`, `FHD`, `4K`, `HEVC`, `1080p`…) sont remplacés par la qualité mesurée, suivie du codec s'il n'est pas H.264 : « TF1 », « TF1 FHD », « TF1 4K HEVC ». Un flux nommé « TF1 HD » mais mesuré en 1080p donne « TF1 FHD ».
-- **Une chaîne par qualité** : un flux testé ne correspond qu'à la chaîne de son profil. Si la chaîne n'existe que dans une autre qualité, tvhub propose de créer la variante (« TF1 HD » à côté de « TF1 FHD »), qui reprend logo, groupe et guide TV ; l'import par performance le fait tout seul avec l'option « créer les chaînes des qualités manquantes ».
-- **Refus et mise à l'écart** : ajouter à une chaîne un flux testé d'un autre profil est refusé. Une source dont le test révèle après coup un autre profil est marquée « hors profil » et n'est plus jamais lue (elle reste visible dans l'éditeur). Une source jamais testée est acceptée, faute de mesure.
+- **Ajout d'un flux différent** : ajouter à une chaîne un flux testé d'un autre profil ne le refuse pas, il le range dans la chaîne du même nom qui a ce profil, créée au besoin (même logo, même groupe, même guide).
+- **Après un test** : une source dont le test révèle un autre profil que celui de sa chaîne change de chaîne de la même façon. Une chaîne qui perd ainsi toutes ses sources au profit d'une chaîne existante est supprimée.
+- **Tolérance sur le débit** : une source mesurée un peu en dehors de la classe de sa chaîne (jusqu'à 25 %) y reste, pour qu'un flux à 4,1 Mb/s un jour et 3,9 le lendemain ne change pas de chaîne à chaque test.
+- **Lecture** : une source d'un autre format, codec ou nombre d'images par seconde que sa chaîne n'est jamais lue.
+- **Flux non testé** : rien ne dit qu'il diffère, il peut être ajouté à n'importe quelle chaîne ; il sera rangé à son premier test.
 
 ## Guide TV (programmes)
 
@@ -79,6 +93,9 @@ Tout est automatique :
 
 - **Détection** : si un M3U annonce son guide (`url-tvg` / `x-tvg-url` dans l'en-tête) ou vient d'un serveur Xtream Codes (`get.php` → `xmltv.php`), le guide est ajouté tout seul. L'onglet **Guide TV** permet aussi d'ajouter n'importe quelle URL XMLTV (`.xml` ou `.xml.gz`), avec des guides publics français en un clic.
 - **Association** : une chaîne est reliée au guide par son `tvg-id`. S'il est vide ou inconnu des guides, tvhub le retrouve par le nom (« FR: TF1 FHD » → `TF1.fr`). Il reste modifiable dans l'éditeur de chaîne, avec recherche dans les guides.
+- **Import général** : l'onglet du même nom parcourt toutes les playlists M3U et Stalker box à la recherche des flux des chaînes déjà créées (même nom, une fois retirés qualité, langue et symboles), les teste et les ajoute comme sources à la chaîne de mêmes caractéristiques, sans créer de chaîne d'un nouveau nom. Le même critère existe comme filtre en parcourant une playlist, et comme option à l'ajout d'une playlist (« ne garder que les flux des chaînes déjà présentes »). Un flux non testé ne peut pas être ajouté à une chaîne.
+- **Numéros** : quatre chiffres, calculés et jamais saisis. Les trois premiers désignent le nom de la chaîne (à partir de 100, partagés par toutes les chaînes de ce nom), le quatrième la qualité : 1 pour la meilleure proposée (format, puis images par seconde, puis débit). Première de la liste, TF1 donne `1001` TF1 FHD 50ips, `1002` TF1 FHD 25ips, `1003` TF1 HD. Seules les chaînes publiées dans le M3U comptent : en désactiver une recalcule les numéros, sans trou. L'ordre des noms se règle par le « rang dans la liste » de l'éditeur. Dans le M3U, le nom est suivi de ce qui distingue la chaîne des autres du même nom, et de rien d'autre.
+- **Logos** : le logo vient d'abord du catalogue public [tv-logo/tv-logos](https://github.com/tv-logo/tv-logos) (liste lue sur GitHub une fois par semaine, gardée dans `data/logos.json` ; `LOGO_CATALOG=off` le désactive), cherché par nom épuré et par langue. À défaut, une chaîne reliée à un guide prend le logo de ce guide (celui sur lequel le plus de guides s'accordent), si bien que toutes les chaînes de même nom ont le même logo, quel que soit le fournisseur de leurs flux. Une chaîne inconnue des guides garde le logo de son flux s'il est utilisable (URL `http(s)` complète) ; les chemins relatifs des M3U, qui ne mènent nulle part, sont écartés. Un logo saisi à la main dans l'éditeur n'est jamais remplacé ; vidé, il suit de nouveau le guide.
 - **Mise à jour** : les guides sont retéléchargés toutes les 12 h. Seuls les programmes de vos chaînes sont conservés (les guides de fournisseurs décrivent parfois des dizaines de milliers de chaînes).
 - **Sortie** : `/epg.xml` contient le guide de vos chaînes publiées ; il est référencé dans l'en-tête de `/playlist.m3u`, donc la plupart des lecteurs le trouvent seuls.
 
@@ -99,6 +116,7 @@ Par variables d'environnement (voir `docker-compose.yml`) :
 | `STALL_TIMEOUT_SECONDS` | `20` | Silence maximal d'une source qui n'a encore rien envoyé avant de passer à la suivante. |
 | `BUFFER_SECONDS` | `3` | Retard gardé entre la source et les spectateurs : c'est la marge qui permet de changer de source sans coupure. |
 | `SWITCH_AFTER_SECONDS` | `1` | Silence à partir duquel une source en cours de lecture est considérée comme bloquée et remplacée. |
+| `RECONNECT_SECONDS` | `120` | Durée pendant laquelle une chaîne qui était en lecture continue d'essayer de se reconnecter quand plus aucune source ne répond (même s'il n'y en a qu'une). Les spectateurs restent connectés et l'image reprend dès qu'une source revient. |
 | `EPG_REFRESH_HOURS` | `12` | Intervalle de retéléchargement des guides TV. |
 | `EPG_DAYS` | `7` | Nombre de jours de programmes conservés. |
 | `DATA_DIR` | `/data` | Emplacement de la base SQLite. |
@@ -140,8 +158,9 @@ go test ./...
 |---|---|
 | `cmd/tvhub` | Point d'entrée. |
 | `internal/m3u` | Analyseur de playlists M3U. |
+| `internal/stalker` | Client des portails Stalker / Ministra (connexion par MAC, chaînes, liens de lecture). |
 | `internal/epg` | Lecture des guides XMLTV, rapprochement des noms de chaînes. |
-| `internal/probe` | Test d'un flux : mesure, notation, profil (qualité + codec) et nommage. |
+| `internal/probe` | Test d'un flux : mesure, notation, profil (format, codec, images/s, débit, langue) et nom épuré. |
 | `internal/store` | Persistance SQLite (playlists, flux, chaînes, sources). |
 | `internal/stream` | Hubs de diffusion : tampon partagé, bascule et raccord entre sources (`splice.go`), ffmpeg. |
 | `internal/api` | API REST, M3U de sortie, points d'accès aux flux. |
@@ -154,6 +173,7 @@ go test ./...
 | GET | `/playlist.m3u` | M3U des chaînes publiées |
 | GET | `/stream/{id}.ts` | Flux MPEG-TS d'une chaîne |
 | GET/POST | `/api/playlists` | Lister / ajouter (`{name, url}` ou `{name, content}`) |
+| POST | `/api/playlists` | Ajouter un portail Stalker : `{kind: "stalker", name, url, mac}` |
 | PUT/DELETE | `/api/playlists/{id}` | Modifier / supprimer |
 | POST | `/api/playlists/{id}/refresh` | Re-télécharger |
 | GET | `/api/playlists/{id}/entries?q=&group=&limit=&offset=` | Flux d'une playlist |

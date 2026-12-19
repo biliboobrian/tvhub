@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tvhub/internal/epg"
 	"tvhub/internal/probe"
 	"tvhub/internal/store"
 )
@@ -49,6 +48,7 @@ type testRequest struct {
 	Group        *string `json:"group"`
 	Verdict      string  `json:"verdict"`
 	OnlyUntested bool    `json:"only_untested"`
+	Known        bool    `json:"known"` // only the streams of channels that already exist
 	Parallel     int     `json:"parallel"`
 	Seconds      int     `json:"seconds"`
 
@@ -77,6 +77,9 @@ func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) 
 	}
 	if req.OnlyUntested {
 		f.Verdict = "untested"
+	}
+	if req.Known {
+		f.Imported = "known"
 	}
 	if len(req.EntryIDs) > 0 {
 		f = store.EntryFilter{PlaylistID: playlistID}
@@ -167,7 +170,12 @@ func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) 
 		job.mu.Lock()
 		job.Current = it.e.Name
 		job.mu.Unlock()
-		res := probe.Run(ctx, s.cfg.FFmpegPath, it.e.URL, ua, time.Duration(req.Seconds)*time.Second)
+		var res probe.Result
+		if link, err := s.links.Resolve(ctx, it.e.URL); err != nil {
+			res = probe.Failed(err.Error())
+		} else {
+			res = probe.Run(ctx, s.cfg.FFmpegPath, link, ua, time.Duration(req.Seconds)*time.Second)
+		}
 
 		mu.Lock()
 		inflight--
@@ -381,15 +389,19 @@ func (s *Server) handleCancelTest(w http.ResponseWriter, r *http.Request) {
 // ------------------------------------------- matching entries to channels
 
 // entryMatch tells which channel a playlist entry corresponds to. Channels
-// are locked to a quality and a codec, so a tested entry only corresponds to
-// the channel of its own profile; when the channel exists in other profiles
-// only, Create holds the name of the channel that would have to be created.
+// are locked to a profile (quality, codec, frame rate, bitrate class and
+// language), so a tested entry only corresponds to the channel of its own
+// profile; when the channel exists in other profiles only, Create holds the
+// name of the channel that would have to be created.
 type entryMatch struct {
 	ChannelID   int64  `json:"channel_id"` // 0 when the channel does not exist yet
 	ChannelName string `json:"channel_name"`
 	Already     bool   `json:"already"` // the entry is already a source of it
-	Create      string `json:"create"`  // name of the missing channel, if any
-	Sibling     string `json:"sibling"` // existing channel of another profile
+	// Profile of the channel, when it is locked: tells channels of the same name apart.
+	ChannelProfile string `json:"channel_profile"`
+	Create         string `json:"create"`  // name of the missing channel, if any
+	Profile        string `json:"profile"` // profile of the missing channel
+	Sibling        string `json:"sibling"` // existing channel of another profile
 
 	sibling *store.Channel
 	profile probe.Profile
@@ -399,6 +411,10 @@ type channelMatcher struct {
 	byTvg  map[string][]*store.Channel
 	byName map[string][]*store.Channel
 }
+
+// nameKey is what two names of the same channel have in common: "FR: TF1
+// FHD" and "tf1" give the same key.
+func nameKey(name string) string { return store.NameKey(name) }
 
 func (s *Server) newChannelMatcher() (*channelMatcher, error) {
 	chans, err := s.store.ListChannels()
@@ -412,9 +428,7 @@ func (s *Server) newChannelMatcher() (*channelMatcher, error) {
 			k := strings.ToLower(c.TvgID)
 			m.byTvg[k] = append(m.byTvg[k], c)
 		}
-		// Normalize drops the quality markers: "TF1 HD" and "TF1 FHD" are
-		// two profiles of the same channel.
-		if k := epg.Normalize(c.Name); k != "" {
+		if k := nameKey(c.Name); k != "" {
 			m.byName[k] = append(m.byName[k], c)
 		}
 	}
@@ -429,7 +443,7 @@ func (s *Server) newChannelMatcher() (*channelMatcher, error) {
 // locks it (in this matcher only), exactly as importing it would: the next
 // entries of another quality then go to another channel.
 func (m *channelMatcher) match(e store.Entry, claim bool) *entryMatch {
-	family := m.byName[epg.Normalize(e.Name)]
+	family := m.byName[nameKey(e.Name)]
 	if len(family) == 0 && e.TvgID != "" {
 		family = m.byTvg[strings.ToLower(e.TvgID)]
 	}
@@ -437,6 +451,7 @@ func (m *channelMatcher) match(e store.Entry, claim bool) *entryMatch {
 		return nil
 	}
 	p, tested := probe.ProfileFromJSON(e.Test)
+	p = p.WithLang(e.Lang)
 	var c *store.Channel
 	if tested {
 		for _, cand := range family { // the channel of this very profile…
@@ -449,13 +464,13 @@ func (m *channelMatcher) match(e store.Entry, claim bool) *entryMatch {
 			if c == nil && !cand.Profile().Locked() {
 				c = cand
 				if claim {
-					c.Quality, c.Codec = p.Quality, p.Codec
+					c.SetProfile(p)
 				}
 			}
 		}
 		if c == nil {
 			return &entryMatch{
-				Create: p.Name(probe.BaseName(family[0].Name)), Sibling: family[0].Name,
+				Create: probe.BaseName(family[0].Name), Profile: p.String(), Sibling: family[0].Name,
 				sibling: family[0], profile: p,
 			}
 		}
@@ -463,6 +478,9 @@ func (m *channelMatcher) match(e store.Entry, claim bool) *entryMatch {
 		c = family[0]
 	}
 	out := &entryMatch{ChannelID: c.ID, ChannelName: c.Name}
+	if c.Profile().Locked() {
+		out.ChannelProfile = c.Profile().String()
+	}
 	for _, src := range c.Sources {
 		if src.URL == e.URL || (src.PlaylistID == e.PlaylistID && src.EntryKey == e.Key) {
 			out.Already = true
@@ -477,6 +495,9 @@ type addOptions struct {
 	MinVerdict string `json:"min_verdict"` // "good" (default) or "fair"
 	Sort       bool   `json:"sort"`        // then order the sources of those channels by performance
 	Create     bool   `json:"create"`      // create the channels that do not exist (at all, or in this quality)
+	// KnownOnly leaves aside the streams of channels that do not exist at
+	// all: Create then only makes the missing qualities of existing names.
+	KnownOnly bool `json:"known_only"`
 }
 
 type addResult struct {
@@ -516,20 +537,20 @@ func (s *Server) addMatching(playlistID int64, opts addOptions) (addResult, erro
 	perChannel := map[int64][]int64{}
 	touched := map[int64]bool{} // channels these streams belong to, new source or not
 	variants := map[string]*variant{}
-	newNames := map[string]string{} // channel + profile -> name of the channel being created
+	newNames := map[string]string{} // name key -> name of the channels being created
 	var variantOrder []string
 	for _, e := range entries {
 		m := matcher.match(e, true)
-		if m == nil && opts.Create {
+		if m == nil && opts.Create && !opts.KnownOnly {
 			// No channel of that name at all: one is created per measured
 			// profile, and the streams of the same channel are grouped in it.
 			if p, ok := probe.ProfileFromJSON(e.Test); ok {
-				m = &entryMatch{Create: p.Name(probe.BaseName(e.Name))}
-				key := epg.Normalize(e.Name) + "|" + p.String()
-				if name, seen := newNames[key]; seen {
-					m.Create = name
+				p = p.WithLang(e.Lang)
+				m = &entryMatch{Create: probe.BaseName(e.Name), profile: p}
+				if name, seen := newNames[nameKey(e.Name)]; seen {
+					m.Create = name // same channel, written another way
 				} else {
-					newNames[key] = m.Create
+					newNames[nameKey(e.Name)] = m.Create
 				}
 			}
 		}
@@ -542,11 +563,13 @@ func (s *Server) addMatching(playlistID int64, opts addOptions) (addResult, erro
 				res.Sources++
 			}
 		case opts.Create:
-			v := variants[m.Create]
+			// One channel per name and per profile.
+			key := nameKey(m.Create) + "|" + m.profile.String()
+			v := variants[key]
 			if v == nil {
 				v = &variant{name: m.Create, sibling: m.sibling}
-				variants[m.Create] = v
-				variantOrder = append(variantOrder, m.Create)
+				variants[key] = v
+				variantOrder = append(variantOrder, key)
 			}
 			v.ids = append(v.ids, e.ID)
 			res.Sources++
@@ -558,13 +581,13 @@ func (s *Server) addMatching(playlistID int64, opts addOptions) (addResult, erro
 			return res, err
 		}
 	}
-	for _, name := range variantOrder {
-		v := variants[name]
+	for _, key := range variantOrder {
+		v := variants[key]
 		ids, err := s.store.ImportEntries(store.ImportRequest{EntryIDs: v.ids, Mode: store.ImportMerge, Name: v.name})
 		if err != nil {
 			return res, err
 		}
-		// The new channel is the same channel in another quality: it keeps
+		// The new channel is the same channel in another profile: it keeps
 		// the logo, the group and the guide of its sibling.
 		if c, err := s.store.GetChannel(ids[0]); err == nil && v.sibling != nil {
 			c.Logo, c.Group, c.TvgID = v.sibling.Logo, v.sibling.Group, v.sibling.TvgID

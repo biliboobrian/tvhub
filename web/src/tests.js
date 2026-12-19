@@ -61,8 +61,36 @@ export function stabilityDetail(st) {
   ].filter(Boolean).join(' · ')
 }
 
+/** Languages streams are announced in, by code. */
+export const LANGS = {
+  FR: 'Français', EN: 'Anglais', DE: 'Allemand', ES: 'Espagnol', IT: 'Italien', PT: 'Portugais', NL: 'Néerlandais',
+  AR: 'Arabe', TR: 'Turc', PL: 'Polonais', RU: 'Russe', RO: 'Roumain', EL: 'Grec', SQ: 'Albanais', SV: 'Suédois',
+  DA: 'Danois', NO: 'Norvégien', FI: 'Finnois', HU: 'Hongrois', CS: 'Tchèque', BG: 'Bulgare', SR: 'Serbe', HR: 'Croate',
+  UK: 'Ukrainien', HE: 'Hébreu', FA: 'Persan', UR: 'Ourdou', HI: 'Hindi', ZH: 'Chinois', JA: 'Japonais', KO: 'Coréen',
+}
+export const langLabel = (code) => LANGS[code] || code
+
 export const QUALITIES = ['SD', 'HD', 'FHD', 'QHD', '4K', 'Audio']
 export const CODECS = ['h264', 'hevc', 'mpeg2', 'av1', 'vp9', 'aac', 'mp3']
 
-/** "FHD · H264", or '' when the channel is not locked yet. */
-export const profileLabel = (c) => (c.quality ? `${c.quality} · ${(c.codec || '').toUpperCase()}` : '')
+export const FRAME_RATES = [24, 25, 30, 50, 60]
+export const BITRATES = ['0-2', '2-4', '4-8', '8-15', '15+']
+export const bitrateLabel = (b) => (b === '15+' ? '15 Mb/s et plus' : `${b.replace('-', ' à ')} Mb/s`)
+
+/**
+ * The characteristics a channel is locked to, as labelled values; [] when
+ * it is not locked yet. Two channels of the same name differ by these.
+ */
+export function profileParts(c) {
+  if (!c.quality) return []
+  return [
+    { key: 'quality', label: c.quality, title: 'Format' },
+    { key: 'codec', label: (c.codec || '').toUpperCase(), title: 'Codec' },
+    c.fps ? { key: 'fps', label: `${c.fps} i/s`, title: 'Images par seconde' } : null,
+    c.bitrate ? { key: 'bitrate', label: bitrateLabel(c.bitrate), title: 'Débit' } : null,
+    { key: 'lang', label: c.lang || 'langue ?', title: c.lang ? `Langue : ${langLabel(c.lang)}` : 'Langue inconnue' },
+  ].filter((p) => p && p.label)
+}
+
+/** "FHD · H264 · 50 i/s · 4 à 8 Mb/s · FR", or '' when the channel is not locked yet. */
+export const profileLabel = (c) => profileParts(c).map((p) => p.label).join(' · ')

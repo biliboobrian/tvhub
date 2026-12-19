@@ -214,6 +214,7 @@ func (s *Store) AutoMatchEPG() (int, error) {
 		return 0, err
 	}
 	known := map[string]bool{}
+	norms := map[string]string{} // lower-cased id -> names of the guide channels that have it
 	byName := map[string]string{}
 	for rows.Next() {
 		var id, norm string
@@ -222,6 +223,7 @@ func (s *Store) AutoMatchEPG() (int, error) {
 			return 0, err
 		}
 		known[strings.ToLower(id)] = true
+		norms[strings.ToLower(id)] += "|" + norm + "|"
 		for _, k := range strings.Split(norm, "|") {
 			if _, dup := byName[k]; k != "" && !dup {
 				byName[k] = id
@@ -247,8 +249,13 @@ func (s *Store) AutoMatchEPG() (int, error) {
 			rows.Close()
 			return 0, err
 		}
-		if tvgID != "" && known[strings.ToLower(tvgID)] {
-			continue
+		if k := strings.ToLower(tvgID); tvgID != "" && known[k] {
+			// Portals and some guides both number their channels: "2885" may
+			// be another channel altogether in the guide. Such an id is only
+			// trusted when the names agree.
+			if strings.Trim(tvgID, "0123456789") != "" || strings.Contains(norms[k], "|"+epg.Normalize(name)+"|") {
+				continue
+			}
 		}
 		if match, ok := byName[epg.Normalize(name)]; ok {
 			updates[id] = match
@@ -453,4 +460,123 @@ func (s *Store) EPGExport(since int64, channel func(id, name, logo string), prog
 		programme(id, p)
 	}
 	return rows.Err()
+}
+
+// ------------------------------------------------------------------- logos
+
+// validLogo reports whether a logo can be displayed by a player: an absolute
+// http(s) URL. Playlists and guides also carry relative paths and broken
+// concatenations ("https://a.frhttps://b.fr/x.png").
+func validLogo(u string) bool {
+	rest, ok := strings.CutPrefix(u, "https://")
+	if !ok {
+		if rest, ok = strings.CutPrefix(u, "http://"); !ok {
+			return false
+		}
+	}
+	host, _, _ := strings.Cut(rest, "/")
+	return host != "" && !strings.ContainsAny(u, " \t\r\n\"<>") && !strings.Contains(rest, "://")
+}
+
+// SyncLogos gives every channel a logo that works and does not depend on
+// the playlists its streams came from. In order: the logo the catalogue has
+// for exactly this channel, the icon of its guide channel (the one most
+// guides agree on), the logo of its brand in the catalogue, the logo of its
+// stream when it is usable, or else the logo of a channel of the same name.
+// A logo typed by hand is never replaced. catalogue may be nil.
+// It returns how many channels changed.
+func (s *Store) SyncLogos(catalogue func(name, lang, defaultLang string) (url string, exact bool)) (int, error) {
+	rows, err := s.db.Query(`SELECT LOWER(xmltv_id), icon, COUNT(*) FROM epg_channels WHERE icon != '' GROUP BY 1, 2`)
+	if err != nil {
+		return 0, err
+	}
+	type pick struct {
+		icon  string
+		votes int
+	}
+	icons := map[string]pick{}
+	for rows.Next() {
+		var id, icon string
+		var votes int
+		if err := rows.Scan(&id, &icon, &votes); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if !validLogo(icon) {
+			continue
+		}
+		best := icons[id]
+		secure, bestSecure := strings.HasPrefix(icon, "https://"), strings.HasPrefix(best.icon, "https://")
+		if votes > best.votes || (votes == best.votes && (secure && !bestSecure || secure == bestSecure && icon < best.icon)) {
+			icons[id] = pick{icon, votes}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	// Channels whose language is unknown are looked up as the others.
+	var defaultLang string
+	s.db.QueryRow(`SELECT lang FROM channels WHERE lang != '' GROUP BY lang ORDER BY COUNT(*) DESC LIMIT 1`).Scan(&defaultLang)
+
+	rows, err = s.db.Query(`SELECT id, name, tvg_id, logo, lang FROM channels WHERE logo_manual = 0 ORDER BY id`)
+	if err != nil {
+		return 0, err
+	}
+	type channel struct {
+		id              int64
+		name, old, logo string
+		fromGuide       bool // from the catalogue or a guide, not from a stream
+	}
+	var chans []*channel
+	for rows.Next() {
+		c := &channel{}
+		var tvg, lang, brand string
+		if err := rows.Scan(&c.id, &c.name, &tvg, &c.old, &lang); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if catalogue != nil {
+			if u, exact := catalogue(c.name, lang, defaultLang); exact {
+				c.logo, c.fromGuide = u, true
+			} else {
+				brand = u
+			}
+		}
+		if p, ok := icons[strings.ToLower(tvg)]; c.logo == "" && ok && tvg != "" {
+			c.logo, c.fromGuide = p.icon, true
+		}
+		if c.logo == "" && brand != "" {
+			c.logo, c.fromGuide = brand, true
+		}
+		if c.logo == "" && validLogo(c.old) {
+			c.logo = c.old
+		}
+		chans = append(chans, c)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	// Channels of the same name share a logo: the guide's when one has it.
+	byName := map[string]*channel{}
+	for _, c := range chans {
+		k := strings.ToLower(c.name)
+		if cur := byName[k]; c.logo != "" && (cur == nil || (c.fromGuide && !cur.fromGuide)) {
+			byName[k] = c
+		}
+	}
+	changed := 0
+	for _, c := range chans {
+		if ref := byName[strings.ToLower(c.name)]; ref != nil && !c.fromGuide {
+			c.logo = ref.logo
+		}
+		if c.logo == c.old {
+			continue
+		}
+		if _, err := s.db.Exec(`UPDATE channels SET logo = ? WHERE id = ?`, c.logo, c.id); err != nil {
+			return changed, err
+		}
+		changed++
+	}
+	return changed, nil
 }

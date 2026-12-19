@@ -3,10 +3,13 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
+	"tvhub/internal/epg"
+	"tvhub/internal/lang"
 	"tvhub/internal/probe"
 )
 
@@ -63,17 +66,141 @@ func migrate(db *sql.DB) error {
 		`ALTER TABLE sources ADD COLUMN tested_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE channels ADD COLUMN quality TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE channels ADD COLUMN codec TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE playlists ADD COLUMN kind TEXT NOT NULL DEFAULT 'm3u'`,
+		`ALTER TABLE playlists ADD COLUMN mac TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE playlists ADD COLUMN only_known INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE entries ADD COLUMN name_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE entries ADD COLUMN lang TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channels ADD COLUMN fps INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channels ADD COLUMN bitrate TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channels ADD COLUMN lang TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE sources ADD COLUMN lang TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channels ADD COLUMN logo_manual INTEGER NOT NULL DEFAULT 0`,
+		// Without these, telling whether an entry is used by a channel, or
+		// belongs to one, reads a whole table for each entry.
+		`CREATE INDEX IF NOT EXISTS sources_entry ON sources(playlist_id, entry_key)`,
+		`DROP INDEX IF EXISTS entries_playlist_name`,
+		`CREATE INDEX IF NOT EXISTS entries_name ON entries(name_key, playlist_id)`,
+		`CREATE INDEX IF NOT EXISTS entries_playlist ON entries(playlist_id)`,
+		`CREATE INDEX IF NOT EXISTS entries_playlist_lang ON entries(playlist_id, lang)`,
+		`CREATE INDEX IF NOT EXISTS entries_playlist_names ON entries(playlist_id, name)`,
+		`CREATE INDEX IF NOT EXISTS entries_url ON entries(url)`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 	}
-	_, err := db.Exec(copyTestsToSources)
-	return err
+	if _, err := db.Exec(copyTestsToSources); err != nil {
+		return err
+	}
+	return nil
+}
+
+// NameKey is what two names of the same channel have in common: "FR: TF1
+// FHD" and "tf1" give the same key.
+func NameKey(name string) string {
+	if k := epg.Normalize(probe.BaseName(name)); k != "" {
+		return k
+	}
+	return strings.ToLower(strings.TrimSpace(name)) + " "
+}
+
+// fillNameKeys gives their key to the entries stored before it existed.
+func fillNameKeys(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, name FROM entries WHERE name_key = ''`)
+	if err != nil {
+		return err
+	}
+	keys := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return err
+		}
+		keys[id] = NameKey(name)
+	}
+	if err := rows.Close(); err != nil || len(keys) == 0 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`UPDATE entries SET name_key = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for id, k := range keys {
+		if _, err := stmt.Exec(k, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// fillLanguages gives a language to the entries that have none, with the
+// current rules (those stored by an older version were not all recognised).
+func fillLanguages(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, name, grp FROM entries WHERE lang = ''`)
+	if err != nil {
+		return err
+	}
+	found := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var name, group string
+		if err := rows.Scan(&id, &name, &group); err != nil {
+			rows.Close()
+			return err
+		}
+		if l := lang.Guess(name, group); l != "" {
+			found[id] = l
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for id, l := range found {
+		if _, err := tx.Exec(`UPDATE entries SET lang = ? WHERE id = ?`, l, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // SaveTest records the result (JSON) of testing an entry: as its latest
 // result, in its history, and on the channel sources that use this stream.
+// Untested counts the entries among ids that have no test on record: a
+// stream nobody measured has no known characteristics to file it under.
+func (s *Store) Untested(ids []int64) (int, error) {
+	n := 0
+	for start := 0; start < len(ids); start += 500 {
+		chunk := ids[start:min(start+500, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		var c int
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM entries e
+			LEFT JOIN entry_tests t ON t.playlist_id = e.playlist_id AND t.key = e.key
+			WHERE t.key IS NULL AND e.id IN (?`+strings.Repeat(`,?`, len(chunk)-1)+`)`, args...).Scan(&c)
+		if err != nil {
+			return 0, err
+		}
+		n += c
+	}
+	return n, nil
+}
+
 func (s *Store) SaveTest(e Entry, verdict string, score int, result []byte) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -83,6 +210,10 @@ func (s *Store) SaveTest(e Entry, verdict string, score int, result []byte) erro
 	now := time.Now().Unix()
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO entry_tests (playlist_id, key, url, tested_at, verdict, score, result)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`, e.PlaylistID, e.Key, e.URL, now, verdict, score, string(result)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE entries SET lang = COALESCE(json_extract(?, '$.languages[0]'), '')
+		WHERE playlist_id = ? AND key = ? AND lang = ''`, string(result), e.PlaylistID, e.Key); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO entry_test_history (playlist_id, key, url, tested_at, result) VALUES (?, ?, ?, ?, ?)`,
@@ -118,22 +249,171 @@ func (s *Store) SaveTest(e Entry, verdict string, score int, result []byte) erro
 		return err
 	}
 	s.lockChannels(channels)
+	return s.regroup(channels)
+}
+
+// regroup enforces the rule that a channel only holds streams of its own
+// profile, once tests have told what the streams really are: a source that
+// does not have the profile of its channel moves to the channel of the same
+// name that has it, created if needed (same logo, group and guide).
+//
+// When no tested source of a channel has its profile any more, the channel
+// itself follows its first tested source instead of being emptied, unless
+// that profile already has its channel: the sources join it, and a channel
+// left without any source is removed.
+func (s *Store) regroup(ids []int64) error {
+	for _, id := range ids {
+		c, err := s.getChannel(id)
+		if err != nil || !c.Profile().Locked() {
+			continue
+		}
+		var tested, differing []Source
+		for _, src := range c.Sources {
+			if len(src.Test) == 0 {
+				continue
+			}
+			if _, ok := probe.ProfileFromJSON(src.Test); !ok {
+				continue // did not play: says nothing about its profile
+			}
+			tested = append(tested, src)
+			if src.Differs {
+				differing = append(differing, src)
+			}
+		}
+		if len(differing) == 0 {
+			continue
+		}
+		sibling := func(p probe.Profile) (int64, error) { // the channel of the same name with this profile
+			var target int64
+			err := s.db.QueryRow(`SELECT id FROM channels WHERE id != ? AND name = ? COLLATE NOCASE
+				AND quality = ? AND codec = ? AND fps = ? AND bitrate = ? AND lang = ? ORDER BY id LIMIT 1`,
+				c.ID, c.Name, p.Quality, p.Codec, p.FPS, p.Bitrate, p.Lang).Scan(&target)
+			return target, err
+		}
+		first, _ := probe.ProfileFromJSON(tested[0].Test)
+		first = first.WithLang(tested[0].Lang)
+		if _, err := sibling(first); len(differing) == len(tested) && errors.Is(err, sql.ErrNoRows) {
+			c.SetProfile(first)
+			if err := s.UpdateChannel(c); err != nil {
+				return err
+			}
+			if c, err = s.getChannel(id); err != nil {
+				return err
+			}
+			differing = differing[:0]
+			for _, src := range c.Sources {
+				if src.Differs {
+					differing = append(differing, src)
+				}
+			}
+		}
+		for _, src := range differing {
+			p, _ := probe.ProfileFromJSON(src.Test)
+			p = p.WithLang(src.Lang)
+			target, err := sibling(p)
+			if errors.Is(err, sql.ErrNoRows) {
+				n := Channel{Name: c.Name, Logo: c.Logo, Group: c.Group, TvgID: c.TvgID, Enabled: c.Enabled}
+				n.SetProfile(p)
+				if n, err = s.CreateChannel(n); err == nil {
+					target = n.ID
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := s.db.Exec(`UPDATE sources SET channel_id = ?,
+				priority = (SELECT COALESCE(MAX(priority), -1) + 1 FROM sources WHERE channel_id = ?) WHERE id = ?`,
+				target, target, src.ID); err != nil {
+				return err
+			}
+		}
+		// Every source it had went to the channel of their real profile.
+		if len(differing) > 0 && len(differing) == len(c.Sources) {
+			if err := s.DeleteChannel(c.ID); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
+// harmonize brings the channels of an older version to the current model,
+// once: bare names ("FR: TF1 FHD" -> "TF1"), and a complete profile (frame
+// rate, bitrate class and language were not part of it).
+func (s *Store) harmonize() error {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version >= 6 {
+		return err
+	}
+	if err := fillLanguages(s.db); err != nil {
+		return err
+	}
+	if err := s.cleanChannels(); err != nil {
+		return err
+	}
+	// Then the sources already known not to have the profile of their
+	// channel move to the channel that has it.
+	chans, err := s.ListChannels()
+	if err != nil {
+		return err
+	}
+	ids := make([]int64, len(chans))
+	for i, c := range chans {
+		ids[i] = c.ID
+	}
+	if err := s.regroup(ids); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`PRAGMA user_version = 6`)
+	return err
+}
+
+func (s *Store) cleanChannels() error {
+	if _, err := s.db.Exec(`UPDATE sources SET lang = COALESCE((SELECT e.lang FROM entries e
+		WHERE e.playlist_id = sources.playlist_id AND e.key = sources.entry_key LIMIT 1), '')
+		WHERE lang = '' AND entry_key != ''`); err != nil {
+		return err
+	}
+	chans, err := s.ListChannels()
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, c := range chans {
+		p := c.Profile()
+		if p.Locked() {
+			for _, src := range c.Sources {
+				if sp, ok := probe.ProfileFromJSON(src.Test); ok && sp.Quality == p.Quality && sp.Codec == p.Codec {
+					p = sp.WithLang(src.Lang)
+					break
+				}
+			}
+		}
+		if _, err := tx.Exec(`UPDATE channels SET name = ?, fps = ?, bitrate = ?, lang = ? WHERE id = ?`,
+			probe.BaseName(c.Name), p.FPS, p.Bitrate, p.Lang, c.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // lockChannels gives a profile to the channels that have none yet, from
-// their first tested source in priority order, and names them after it:
-// "TF1" becomes "TF1 FHD" once its stream was measured at 1080p.
+// their first tested source in priority order.
 func (s *Store) lockChannels(ids []int64) {
 	for _, id := range ids {
-		c, err := s.GetChannel(id)
+		c, err := s.getChannel(id)
 		if err != nil || c.Profile().Locked() {
 			continue
 		}
 		for _, src := range c.Sources {
 			if p, ok := probe.ProfileFromJSON(src.Test); ok {
-				s.db.Exec(`UPDATE channels SET quality = ?, codec = ?, name = ? WHERE id = ?`,
-					p.Quality, p.Codec, p.Name(probe.BaseName(c.Name)), id)
+				p = p.WithLang(src.Lang)
+				s.db.Exec(`UPDATE channels SET quality = ?, codec = ?, fps = ?, bitrate = ?, lang = ? WHERE id = ?`,
+					p.Quality, p.Codec, p.FPS, p.Bitrate, p.Lang, id)
 				break
 			}
 		}
@@ -170,8 +450,12 @@ func (s *Store) TestHistory(entryID int64) ([]TestRecord, error) {
 
 // TestCounts returns how many entries of a playlist got each verdict.
 func (s *Store) TestCounts(playlistID int64) (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT COALESCE(t.verdict, 'untested'), COUNT(*) FROM `+entriesWithTests+`
-		WHERE e.playlist_id = ? GROUP BY 1`, playlistID)
+	// From the tests, far fewer than the entries: the untested are the rest.
+	var all int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM entries INDEXED BY entries_playlist WHERE playlist_id = ?`, playlistID).Scan(&all); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT t.verdict, COUNT(*) FROM `+testedEntries+` WHERE t.playlist_id = ? GROUP BY 1`, playlistID)
 	if err != nil {
 		return nil, err
 	}
@@ -184,8 +468,32 @@ func (s *Store) TestCounts(playlistID int64) (map[string]int, error) {
 			return nil, err
 		}
 		out[verdict] = n
+		all -= n
+	}
+	if all > 0 {
+		out["untested"] = all
 	}
 	return out, rows.Err()
+}
+
+// AdoptTests gives the untested entries the result of the same stream (same
+// URL) already tested in another playlist: the same address is not tested
+// twice. It returns how many entries received a result.
+func (s *Store) AdoptTests() (int, error) {
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO entry_tests (playlist_id, key, url, tested_at, verdict, score, result)
+		SELECT e.playlist_id, e.key, e.url, t.tested_at, t.verdict, t.score, t.result
+		FROM entry_tests t CROSS JOIN entries e INDEXED BY entries_url ON e.url = t.url
+		WHERE e.playlist_id != t.playlist_id ORDER BY t.tested_at DESC`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		if _, err := s.db.Exec(adoptTestLanguages); err != nil {
+			return int(n), err
+		}
+	}
+	return int(n), nil
 }
 
 // TestSummary sums up the last test of the streams of a playlist that are
@@ -204,15 +512,52 @@ type TestSummary struct {
 
 // TestSummaries returns the summary of every playlist, by playlist id.
 func (s *Store) TestSummaries() (map[int64]*TestSummary, error) {
-	rows, err := s.db.Query(`SELECT e.playlist_id, COALESCE(t.verdict, ''),
+	out := map[int64]*TestSummary{}
+	// Every entry starts untested; the imported and the tested ones, far
+	// fewer, are then taken out of that count.
+	rows, err := s.db.Query(`SELECT id, entry_count FROM playlists`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id int64
+		sum := &TestSummary{}
+		if err := rows.Scan(&id, &sum.Untested); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out[id] = sum
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	rows, err = s.db.Query(`SELECT e.playlist_id, COUNT(*) FROM entries e
+		WHERE (e.playlist_id, e.key) IN (SELECT playlist_id, entry_key FROM sources) GROUP BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if sum := out[id]; sum != nil {
+			sum.Imported, sum.Untested = n, sum.Untested-n
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	rows, err = s.db.Query(`SELECT t.playlist_id, t.verdict,
 			COALESCE(json_extract(t.result, '$.stable'), 0), COUNT(*), COALESCE(MAX(t.tested_at), 0),
-			EXISTS (SELECT 1 FROM sources s WHERE s.playlist_id = e.playlist_id AND s.entry_key = e.key)
-		FROM ` + entriesWithTests + ` GROUP BY 1, 2, 3, 6`)
+			EXISTS (SELECT 1 FROM sources s WHERE s.playlist_id = t.playlist_id AND s.entry_key = t.key)
+		FROM ` + testedEntries + ` GROUP BY 1, 2, 3, 6`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[int64]*TestSummary{}
 	for rows.Next() {
 		var (
 			id, last int64
@@ -226,18 +571,14 @@ func (s *Store) TestSummaries() (map[int64]*TestSummary, error) {
 		}
 		sum := out[id]
 		if sum == nil {
-			sum = &TestSummary{}
-			out[id] = sum
+			continue
 		}
 		sum.LastTest = max(sum.LastTest, last)
 		if imported {
-			sum.Imported += n
-			continue
+			continue // already counted, tested or not
 		}
+		sum.Untested -= n
 		switch verdict {
-		case "":
-			sum.Untested += n
-			continue
 		case "good":
 			sum.Good += n
 		case "fair":
@@ -254,6 +595,9 @@ func (s *Store) TestSummaries() (map[int64]*TestSummary, error) {
 			sum.Unstable += n
 		}
 	}
+	for _, sum := range out {
+		sum.Untested = max(sum.Untested, 0)
+	}
 	return out, rows.Err()
 }
 
@@ -263,7 +607,7 @@ func (s *Store) TestSummaries() (map[int64]*TestSummary, error) {
 // then those of another profile than the channel (never played).
 // It reports whether the order changed.
 func (s *Store) SortSourcesByPerformance(channelID int64) (bool, error) {
-	c, err := s.GetChannel(channelID)
+	c, err := s.getChannel(channelID)
 	if err != nil {
 		return false, err
 	}

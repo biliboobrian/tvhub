@@ -1,15 +1,18 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, attempt, notify, ui } from './api.js'
 import ChannelsView from './components/ChannelsView.vue'
 import PlaylistsView from './components/PlaylistsView.vue'
 import StatusView from './components/StatusView.vue'
 import EpgView from './components/EpgView.vue'
+import ImportView from './components/ImportView.vue'
 import PlayerModal from './components/PlayerModal.vue'
 
 const tabs = [
   { id: 'channels', label: 'Chaînes' },
   { id: 'playlists', label: 'Playlists M3U' },
+  { id: 'stalker', label: 'Stalker' },
+  { id: 'import', label: 'Import général' },
   { id: 'epg', label: 'Guide TV' },
   { id: 'status', label: 'Flux actifs' },
 ]
@@ -31,6 +34,11 @@ async function pollActivity() {
   }
   activityTimer = setTimeout(pollActivity, delay)
 }
+
+// Queued tests are summed up in one line: there may be dozens of them.
+const queued = computed(() => ui.activity.filter((a) => a.job?.queued))
+const active = computed(() => ui.activity.filter((a) => !a.job?.queued))
+const queuedStreams = computed(() => queued.value.reduce((n, a) => n + a.job.total, 0))
 
 function eta(job) {
   if (!job.done) return ''
@@ -85,7 +93,9 @@ async function copyUrl() {
 
   <main>
     <ChannelsView v-if="tab === 'channels'" @go-playlists="tab = 'playlists'" />
-    <PlaylistsView v-else-if="tab === 'playlists'" />
+    <PlaylistsView v-else-if="tab === 'playlists'" key="m3u" kind="m3u" />
+    <PlaylistsView v-else-if="tab === 'stalker'" key="stalker" kind="stalker" />
+    <ImportView v-else-if="tab === 'import'" @go-channels="tab = 'channels'" />
     <EpgView v-else-if="tab === 'epg'" />
     <StatusView v-else />
   </main>
@@ -93,14 +103,11 @@ async function copyUrl() {
   <PlayerModal v-if="ui.player" :title="ui.player.title" :url="ui.player.url" @close="ui.player = null" />
 
   <footer v-if="ui.activity.length" class="activity" aria-live="off">
-    <div v-for="a in ui.activity" :key="a.kind + a.name" class="activity-row">
-      <span class="spinner" :class="{ idle: a.job?.queued }"></span>
+    <div v-for="a in active" :key="a.kind + a.name" class="activity-row">
+      <span class="spinner"></span>
       <template v-if="a.kind === 'test'">
         <strong>Test de « {{ a.name }} »</strong>
-        <template v-if="a.job.queued">
-          <span class="muted">en attente ({{ a.job.total.toLocaleString('fr-FR') }} flux) : une autre playlist est en cours de test</span>
-        </template>
-        <template v-else>
+        <template v-if="true">
           <div class="progress"><span :style="{ width: (a.job.done / a.job.total) * 100 + '%' }"></span></div>
           <span>{{ a.job.done.toLocaleString('fr-FR') }} / {{ a.job.total.toLocaleString('fr-FR') }}</span>
           <span v-if="a.job.current" class="muted ellipsis">en cours : {{ a.job.current }}</span>
@@ -112,6 +119,12 @@ async function copyUrl() {
         <strong>Guide TV « {{ a.name }} »</strong>
         <span class="muted">téléchargement et lecture des programmes…</span>
       </template>
+    </div>
+    <div v-if="queued.length" class="activity-row" :title="queued.map((a) => `${a.name} : ${a.job.total} flux`).join('\n')">
+      <span class="spinner idle"></span>
+      <strong>{{ queued.length }} test{{ queued.length > 1 ? 's' : '' }} en attente</strong>
+      <span class="muted">{{ queuedStreams.toLocaleString('fr-FR') }} flux</span>
+      <span class="muted ellipsis wide">{{ queued.map((a) => a.name).join(', ') }}</span>
     </div>
   </footer>
 

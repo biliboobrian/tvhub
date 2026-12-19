@@ -16,6 +16,7 @@ import (
 
 	"tvhub/internal/api"
 	"tvhub/internal/config"
+	"tvhub/internal/stalker"
 	"tvhub/internal/store"
 	"tvhub/internal/stream"
 )
@@ -35,15 +36,23 @@ func main() {
 	if _, err := exec.LookPath(cfg.FFmpegPath); err != nil {
 		log.Printf("WARNING: ffmpeg not found (%q): streams will not play", cfg.FFmpegPath)
 	}
-	mgr := stream.NewManager(stream.FFmpegOpener(cfg.FFmpegPath, cfg.UserAgent), stream.Options{
+	// Streams of Stalker portals are stored as pseudo URLs: the link to play
+	// is asked to the portal each time one is opened.
+	links := stalker.NewResolver(func(id int64) (string, string, error) {
+		p, err := st.GetPlaylist(id)
+		return p.URL, p.MAC, err
+	})
+	open := stream.WithResolver(stream.FFmpegOpener(cfg.FFmpegPath, cfg.UserAgent), links.Resolve)
+	mgr := stream.NewManager(open, stream.Options{
 		BurstBytes:        cfg.BurstBytes,
 		ClientBufferBytes: cfg.ClientBufferBytes,
 		IdleTimeout:       cfg.IdleTimeout,
 		StallTimeout:      cfg.StallTimeout,
 		BufferTime:        cfg.BufferTime,
 		SwitchAfter:       cfg.SwitchAfter,
+		ReconnectTimeout:  cfg.ReconnectTimeout,
 	})
-	srv := api.New(cfg, st, mgr)
+	srv := api.New(cfg, st, mgr, links)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

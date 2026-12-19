@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+
+	"tvhub/internal/stalker"
 )
 
 // Schemes ffmpeg is allowed to open. Notably excludes local files.
@@ -17,8 +19,16 @@ var allowedSchemes = map[string]bool{
 	"rtmps": true, "udp": true, "rtp": true, "srt": true, "mms": true, "mmsh": true,
 }
 
-// CheckURL reports whether a source URL can be relayed.
+// CheckURL reports whether a source URL can be relayed: something ffmpeg
+// may open, or a channel of a Stalker portal (see WithResolver).
 func CheckURL(raw string) error {
+	if _, _, ok := stalker.Parse(raw); ok {
+		return nil
+	}
+	return checkPlayable(raw)
+}
+
+func checkPlayable(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("URL invalide: %q", raw)
@@ -29,12 +39,26 @@ func CheckURL(raw string) error {
 	return nil
 }
 
+// WithResolver makes an opener that first turns the URL of the source into
+// the link to play. Portals hand out links that only live a few seconds, so
+// this happens each time the source is opened.
+func WithResolver(open Opener, resolve func(ctx context.Context, rawURL string) (string, error)) Opener {
+	return func(ctx context.Context, src Source) (io.ReadCloser, error) {
+		link, err := resolve(ctx, src.URL)
+		if err != nil {
+			return nil, err
+		}
+		src.URL = link
+		return open(ctx, src)
+	}
+}
+
 // FFmpegOpener relays sources through ffmpeg, which remuxes whatever the
 // source is (HLS, MPEG-TS over HTTP, RTSP, ...) into a continuous MPEG-TS
 // stream without re-encoding.
 func FFmpegOpener(ffmpegPath, defaultUserAgent string) Opener {
 	return func(ctx context.Context, src Source) (io.ReadCloser, error) {
-		if err := CheckURL(src.URL); err != nil {
+		if err := checkPlayable(src.URL); err != nil {
 			return nil, err
 		}
 		args := []string{"-hide_banner", "-nostdin", "-loglevel", "error"}
@@ -46,7 +70,14 @@ func FFmpegOpener(ffmpegPath, defaultUserAgent string) Opener {
 			if ua != "" {
 				args = append(args, "-user_agent", ua)
 			}
-			args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4")
+			// ffmpeg must not reconnect a continuous stream by itself: servers
+			// then send again several seconds they already sent, and ffmpeg
+			// relays them as if they were new (the picture jumps back). The
+			// hub reconnects instead, and resumes on the exact next frame.
+			// HLS is different: its segments are fetched one by one.
+			if strings.Contains(strings.ToLower(src.URL), ".m3u8") {
+				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4")
+			}
 		}
 		args = append(args,
 			"-fflags", "+genpts+discardcorrupt",
