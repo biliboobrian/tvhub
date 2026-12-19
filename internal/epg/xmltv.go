@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -29,6 +30,10 @@ type Programme struct {
 	SubTitle string
 	Desc     string
 	Category string
+	Icon     string
+	Season   int // counted from 1, 0 when unknown
+	Episode  int // counted from 1, 0 when unknown
+	Year     int
 }
 
 type xmlChannel struct {
@@ -44,6 +49,14 @@ type xmlProgramme struct {
 	SubTitles  []string `xml:"sub-title"`
 	Descs      []string `xml:"desc"`
 	Categories []string `xml:"category"`
+	Date       string   `xml:"date"`
+	Icons      []struct {
+		Src string `xml:"src,attr"`
+	} `xml:"icon"`
+	Episodes []struct {
+		System string `xml:"system,attr"`
+		Value  string `xml:",chardata"`
+	} `xml:"episode-num"`
 }
 
 // Handler receives the content of a guide while it is read. Any field may be
@@ -126,6 +139,26 @@ func parse(r io.Reader, h Handler) error {
 			}
 			p.Title, p.SubTitle, p.Desc = first(x.Titles), first(x.SubTitles), first(x.Descs)
 			p.Category = first(x.Categories)
+			for _, ic := range x.Icons {
+				if src := strings.TrimSpace(ic.Src); strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+					p.Icon = src
+					break
+				}
+			}
+			for _, e := range x.Episodes {
+				season, episode := ParseEpisode(e.System, e.Value)
+				if p.Season == 0 {
+					p.Season = season
+				}
+				if p.Episode == 0 {
+					p.Episode = episode
+				}
+			}
+			if d := strings.TrimSpace(x.Date); len(d) >= 4 {
+				if y, err := strconv.Atoi(d[:4]); err == nil && y > 1880 && y < 2200 {
+					p.Year = y
+				}
+			}
 			if p.Title != "" {
 				h.Programme(p)
 			}

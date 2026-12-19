@@ -45,7 +45,11 @@ CREATE TABLE IF NOT EXISTS epg_programmes (
 	title     TEXT NOT NULL,
 	subtitle  TEXT NOT NULL DEFAULT '',
 	descr     TEXT NOT NULL DEFAULT '',
-	category  TEXT NOT NULL DEFAULT ''
+	category  TEXT NOT NULL DEFAULT '',
+	icon      TEXT NOT NULL DEFAULT '',
+	season    INTEGER NOT NULL DEFAULT 0,
+	episode   INTEGER NOT NULL DEFAULT 0,
+	year      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS epg_programmes_idx ON epg_programmes(xmltv_id, start);
 CREATE INDEX IF NOT EXISTS epg_programmes_source ON epg_programmes(source_id);
@@ -301,13 +305,13 @@ func (s *Store) ReplaceEPGProgrammes(sourceID int64, progs []epg.Programme, want
 	if _, err := tx.Exec(`DELETE FROM epg_programmes WHERE source_id = ?`, sourceID); err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO epg_programmes (source_id, xmltv_id, start, stop, title, subtitle, descr, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO epg_programmes (source_id, xmltv_id, start, stop, title, subtitle, descr, category, icon, season, episode, year) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, p := range progs {
-		if _, err := stmt.Exec(sourceID, p.Channel, p.Start, p.Stop, p.Title, p.SubTitle, p.Desc, p.Category); err != nil {
+		if _, err := stmt.Exec(sourceID, p.Channel, p.Start, p.Stop, p.Title, p.SubTitle, p.Desc, p.Category, p.Icon, p.Season, p.Episode, p.Year); err != nil {
 			return err
 		}
 	}
@@ -380,6 +384,10 @@ type EPGProgramme struct {
 	SubTitle string `json:"subtitle,omitempty"`
 	Desc     string `json:"desc,omitempty"`
 	Category string `json:"category,omitempty"`
+	Icon     string `json:"icon,omitempty"`
+	Season   int    `json:"season,omitempty"`  // counted from 1
+	Episode  int    `json:"episode,omitempty"` // counted from 1
+	Year     int    `json:"year,omitempty"`
 }
 
 // NowNext returns, per channel id, the programme on air and the following one.
@@ -442,7 +450,7 @@ func (s *Store) EPGExport(since int64, channel func(id, name, logo string), prog
 	}
 
 	rows, err = s.db.Query(`WITH pick AS (`+epgPick+`)
-		SELECT c.tvg_id, p.start, p.stop, p.title, p.subtitle, p.descr, p.category
+		SELECT c.tvg_id, p.start, p.stop, p.title, p.subtitle, p.descr, p.category, p.icon, p.season, p.episode, p.year
 		FROM (`+published+`) c
 		JOIN pick ON pick.xmltv_id = c.tvg_id
 		JOIN epg_programmes p ON p.source_id = pick.sid AND p.xmltv_id = pick.xmltv_id
@@ -454,7 +462,7 @@ func (s *Store) EPGExport(since int64, channel func(id, name, logo string), prog
 	for rows.Next() {
 		var id string
 		var p EPGProgramme
-		if err := rows.Scan(&id, &p.Start, &p.Stop, &p.Title, &p.SubTitle, &p.Desc, &p.Category); err != nil {
+		if err := rows.Scan(&id, &p.Start, &p.Stop, &p.Title, &p.SubTitle, &p.Desc, &p.Category, &p.Icon, &p.Season, &p.Episode, &p.Year); err != nil {
 			return err
 		}
 		programme(id, p)

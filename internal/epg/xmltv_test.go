@@ -13,6 +13,7 @@ const sample = `<?xml version="1.0" encoding="ISO-8859-1"?>
   <channel id="France2.fr"><display-name>France 2</display-name></channel>
   <programme start="20261218200000 +0100" stop="20261218210000 +0100" channel="TF1.fr">
     <title lang="fr">Le journal</title><desc>Infos du soir &amp; m` + "\xe9" + `t` + "\xe9" + `o</desc><category>Info</category>
+    <icon src="http://img/journal.jpg"/><episode-num system="xmltv_ns">2.6.</episode-num><date>20240105</date>
   </programme>
   <programme start="20261218210000 +0100" stop="20261218223000 +0100" channel="France2.fr"><title>Film</title></programme>
 </tv>`
@@ -44,6 +45,9 @@ func TestParse(t *testing.T) {
 		p := progs[0]
 		if p.Title != "Le journal" || p.Desc != "Infos du soir & météo" || p.Category != "Info" || p.Stop-p.Start != 3600 {
 			t.Fatalf("programme: %+v", p)
+		}
+		if p.Icon != "http://img/journal.jpg" || p.Season != 3 || p.Episode != 7 || p.Year != 2024 {
+			t.Fatalf("programme details: %+v", p)
 		}
 		if FormatTime(p.Start) != "20261218190000 +0000" {
 			t.Fatalf("start: %s", FormatTime(p.Start))

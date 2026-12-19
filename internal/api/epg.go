@@ -316,8 +316,32 @@ func (s *Server) handleOutputEPG(w http.ResponseWriter, r *http.Request) {
 			if p.Desc != "" {
 				fmt.Fprintf(bw, "<desc>%s</desc>", esc(p.Desc))
 			}
+			if p.Year > 0 {
+				fmt.Fprintf(bw, "<date>%d</date>", p.Year)
+			}
 			if p.Category != "" {
 				fmt.Fprintf(bw, "<category>%s</category>", esc(p.Category))
+			}
+			// Jellyfin, Emby and Kodi only tell films, sport, news and
+			// children's programmes apart from English categories, and a
+			// series from its episode number.
+			for _, kind := range epg.Kinds(p.Category) {
+				if kind == epg.KindMovie && p.Episode > 0 {
+					continue
+				}
+				fmt.Fprintf(bw, "<category>%s</category>", kind)
+			}
+			if p.Icon != "" {
+				fmt.Fprintf(bw, "<icon src=\"%s\"/>", esc(p.Icon))
+			}
+			if p.Season > 0 || p.Episode > 0 {
+				ns := func(n int) string {
+					if n > 0 {
+						return strconv.Itoa(n - 1)
+					}
+					return ""
+				}
+				fmt.Fprintf(bw, "<episode-num system=\"xmltv_ns\">%s.%s.</episode-num>", ns(p.Season), ns(p.Episode))
 			}
 			bw.WriteString("</programme>\n")
 		})

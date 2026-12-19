@@ -98,6 +98,7 @@ Tout est automatique :
 - **Logos** : le logo vient d'abord du catalogue public [tv-logo/tv-logos](https://github.com/tv-logo/tv-logos) (liste lue sur GitHub une fois par semaine, gardée dans `data/logos.json` ; `LOGO_CATALOG=off` le désactive), cherché par nom épuré et par langue. À défaut, une chaîne reliée à un guide prend le logo de ce guide (celui sur lequel le plus de guides s'accordent), si bien que toutes les chaînes de même nom ont le même logo, quel que soit le fournisseur de leurs flux. Une chaîne inconnue des guides garde le logo de son flux s'il est utilisable (URL `http(s)` complète) ; les chemins relatifs des M3U, qui ne mènent nulle part, sont écartés. Un logo saisi à la main dans l'éditeur n'est jamais remplacé ; vidé, il suit de nouveau le guide.
 - **Mise à jour** : les guides sont retéléchargés toutes les 12 h. Seuls les programmes de vos chaînes sont conservés (les guides de fournisseurs décrivent parfois des dizaines de milliers de chaînes).
 - **Sortie** : `/epg.xml` contient le guide de vos chaînes publiées ; il est référencé dans l'en-tête de `/playlist.m3u`, donc la plupart des lecteurs le trouvent seuls.
+- **Jellyfin, Emby, Kodi** : ces logiciels ne lisent pas l'en-tête du M3U, il faut leur donner l'adresse de `/epg.xml` comme guide XMLTV. Pour qu'ils reconnaissent films, séries, sport, infos et programmes jeunesse, le guide publié reprend les numéros de saison et d'épisode, les images et l'année, et ajoute aux catégories françaises leur équivalent anglais (`Movie`, `Sports`, `News`, `Kids`).
 
 ## Configuration
 
