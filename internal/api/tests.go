@@ -294,10 +294,13 @@ func (j *testJob) snapshot() testJob {
 
 // activity describes one background task, for the status bar of the UI.
 type activity struct {
-	Kind       string   `json:"kind"` // "test" or "guide"
-	Name       string   `json:"name"` // playlist or guide
+	Kind       string   `json:"kind"` // "test", "guide" or "scrape"
+	Name       string   `json:"name"` // playlist, guide or page
 	PlaylistID int64    `json:"playlist_id,omitempty"`
 	Job        *testJob `json:"job,omitempty"`
+	// Progress of the import of the Scraper tab.
+	Done  int `json:"done,omitempty"`
+	Total int `json:"total,omitempty"`
 }
 
 // guideBusy holds the name of the guide being downloaded, if any.
@@ -331,6 +334,9 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	})
 	if name := guideBusy.Load(); name != nil {
 		out = append(out, activity{Kind: "guide", Name: *name})
+	}
+	if a, ok := s.scrapeActivity(); ok {
+		out = append(out, a)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

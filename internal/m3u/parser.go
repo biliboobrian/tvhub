@@ -24,6 +24,26 @@ type Entry struct {
 	Key string
 }
 
+// vodExts are the files of films and episodes: a live stream has no
+// extension, or the one of a transport stream or of an HLS playlist.
+var vodExts = map[string]bool{"mp4": true, "mkv": true, "avi": true, "mov": true, "wmv": true, "flv": true, "m4v": true, "webm": true, "divx": true}
+
+// IsVOD tells whether the address is the one of a film or of an episode
+// (video on demand) rather than of a live channel: the /movie/ and
+// /series/ paths of Xtream providers, or a video file.
+func IsVOD(rawURL string) bool {
+	u := strings.ToLower(rawURL)
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	if strings.Contains(u, "/movie/") || strings.Contains(u, "/series/") {
+		return true
+	}
+	slash := strings.LastIndexByte(u, '/')
+	dot := strings.LastIndexByte(u, '.')
+	return dot > slash && slash > strings.Index(u, "//")+1 && vodExts[u[dot+1:]]
+}
+
 var attrRe = regexp.MustCompile(`([A-Za-z0-9_-]+)="([^"]*)"`)
 
 // Parse reads an M3U playlist. Plain lists of URLs (no #EXTINF) are accepted.

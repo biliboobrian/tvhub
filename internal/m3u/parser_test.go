@@ -56,3 +56,20 @@ func TestGuides(t *testing.T) {
 		t.Fatalf("guides: %v (%v)", guides, err)
 	}
 }
+
+func TestIsVOD(t *testing.T) {
+	for url, want := range map[string]bool{
+		"http://p.example:8080/user/pass/123":         false,
+		"http://p.example:8080/live/user/pass/123.ts": false,
+		"http://p.example/live/123.m3u8?token=a.mp4":  false,
+		"http://p.example:8080/movie/user/pass/9.mkv": true,
+		"http://p.example:8080/series/user/pass/9":    true,
+		"https://cdn.example/films/Titre.MP4?x=1":     true,
+		"stalker://3/ffmpeg http://localhost/ch/12":   false,
+		"http://movie.mp4":                            false,
+	} {
+		if got := IsVOD(url); got != want {
+			t.Errorf("IsVOD(%q) = %v, want %v", url, got, want)
+		}
+	}
+}

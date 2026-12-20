@@ -162,6 +162,15 @@ input:disabled { opacity: .5; }
   min-height: 50px; padding: 8px 12px; margin-bottom: 12px;
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
 }
+.selection-bar label.check { display: inline-flex; align-items: center; gap: 6px; }
+.selection-bar input.tiny { width: 64px; }
+.scrape-form { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 8px; }
+.scrape-form textarea { flex: 1; resize: vertical; }
+.scrape-login { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; min-height: 36px; }
+.scrape-login label.check { display: inline-flex; align-items: center; gap: 8px; }
+.scrape-title { font-size: 16px; margin: 20px 0 8px; }
+.table .scrape-url { max-width: 620px; }
+.table .mono { font-family: ui-monospace, Consolas, monospace; }
 .selection-bar.active { border-color: var(--accent); }
 .selection-bar .join { display: inline-flex; }
 .selection-bar .join select { border-radius: 6px 0 0 6px; border-right: 0; max-width: 220px; }

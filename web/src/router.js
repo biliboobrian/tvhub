@@ -5,6 +5,7 @@ import StatusView from './components/StatusView.vue'
 import EpgView from './components/EpgView.vue'
 import ImportView from './components/ImportView.vue'
 import EntryBrowser from './components/EntryBrowser.vue'
+import ScrapeView from './components/ScrapeView.vue'
 
 // Every screen has its address, so it can be bookmarked, reloaded and left
 // with the back button. `meta.tab` names the tab a route belongs to: the
@@ -24,6 +25,7 @@ export const tabs = [
   { id: 'channels', label: 'Chaînes' },
   { id: 'playlists', label: 'Playlists M3U' },
   { id: 'stalker', label: 'Stalker' },
+  { id: 'scrape', label: 'Scraper' },
   { id: 'search', label: 'Recherche' },
   { id: 'import', label: 'Import général' },
   { id: 'epg', label: 'Guide TV' },
@@ -39,6 +41,7 @@ export const router = createRouter({
     { path: '/chaines/:id(\\d+)', name: 'channel-edit', component: ChannelsView, meta: { tab: 'channels' }, props: (r) => ({ edit: id(r) }) },
     ...playlistRoutes('playlists', '/playlists', 'm3u'),
     ...playlistRoutes('stalker', '/stalker', 'stalker'),
+    { path: '/scraper', name: 'scrape', component: ScrapeView, meta: { tab: 'scrape' } },
     { path: '/recherche', name: 'search', component: EntryBrowser, meta: { tab: 'search' } },
     { path: '/import', name: 'import', component: ImportView, meta: { tab: 'import' } },
     { path: '/guide', name: 'epg', component: EpgView, meta: { tab: 'epg' } },

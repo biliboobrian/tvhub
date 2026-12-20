@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,9 @@ type Server struct {
 
 	imgMu       sync.Mutex // one search of programme images at a time
 	imageSearch string     // catalogue asked for the images the guides lack
+
+	scrapeMu sync.Mutex
+	scraped  scrapeSession // last page read by the Scraper tab, and its import
 
 	testMu sync.Mutex
 	tests  map[int64]*testJob // playlist id -> last test run
@@ -108,6 +112,11 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/import/test", s.handleGeneralTest)
 	admin("DELETE /api/import/test", s.handleGeneralCancel)
 	admin("POST /api/import/add", s.handleGeneralAdd)
+
+	admin("GET /api/scrape", s.handleScrapeState)
+	admin("POST /api/scrape", s.handleScrape)
+	admin("POST /api/scrape/import", s.handleScrapeImport)
+	admin("DELETE /api/scrape/import", s.handleScrapeCancel)
 
 	admin("GET /api/epg/sources", s.handleListGuides)
 	admin("POST /api/epg/sources", s.handleAddGuide)
@@ -189,6 +198,14 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 }
 
 // fail maps store errors to HTTP statuses.
+// failStatus is the HTTP status of an error of the store.
+func failStatus(err error) int {
+	if errors.Is(err, store.ErrNotFound) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
+}
+
 func fail(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
@@ -288,6 +305,8 @@ type playlistInput struct {
 	Content      string `json:"content"` // M3U text, instead of a URL
 	// OnlyKnown keeps only the streams of the channels that already exist.
 	OnlyKnown bool `json:"only_known"`
+	// KeepVOD stores the films and episodes too, not only the live channels.
+	KeepVOD bool `json:"keep_vod"`
 
 	// Test, when set, starts a test of every stream right after the import.
 	Test *testRequest `json:"test"`
@@ -325,7 +344,7 @@ func (in *playlistInput) validate() error {
 }
 
 func (in playlistInput) playlist(id int64) store.Playlist {
-	return store.Playlist{ID: id, Kind: in.Kind, Name: in.Name, URL: in.URL, MAC: in.MAC, OnlyKnown: in.OnlyKnown, RefreshHours: in.RefreshHours}
+	return store.Playlist{ID: id, Kind: in.Kind, Name: in.Name, URL: in.URL, MAC: in.MAC, OnlyKnown: in.OnlyKnown, KeepVOD: in.KeepVOD, RefreshHours: in.RefreshHours}
 }
 
 // stalkerEntries turns the channels of a portal into playlist entries. Their
@@ -363,13 +382,24 @@ func (s *Server) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if err := in.validate(); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+	p, status, err := s.createPlaylist(r.Context(), in)
+	if err != nil {
+		writeErr(w, status, err)
 		return
 	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+// createPlaylist loads a playlist or a portal and stores it with its
+// streams. On failure nothing is left behind, and the HTTP status that
+// describes the error is returned with it.
+func (s *Server) createPlaylist(ctx context.Context, in playlistInput) (store.Playlist, int, error) {
+	none := store.Playlist{}
+	if err := in.validate(); err != nil {
+		return none, http.StatusBadRequest, err
+	}
 	if in.URL == "" && in.Content == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("indiquez une URL ou un fichier M3U"))
-		return
+		return none, http.StatusBadRequest, errors.New("indiquez une URL ou un fichier M3U")
 	}
 	// Load before creating anything, so a bad playlist leaves no trace.
 	var (
@@ -379,37 +409,31 @@ func (s *Server) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		err     error
 	)
 	if in.Kind == store.KindStalker {
-		chans, err = stalker.New(in.URL, in.MAC).Channels(r.Context())
+		chans, err = stalker.New(in.URL, in.MAC).Channels(ctx)
 	} else {
-		entries, guides, err = s.loadEntries(r.Context(), in.URL, in.Content)
+		entries, guides, err = s.loadEntries(ctx, in.URL, in.Content)
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
+		return none, http.StatusBadGateway, err
 	}
 	p, err := s.store.CreatePlaylist(in.playlist(0))
 	if err != nil {
-		fail(w, err)
-		return
+		return none, failStatus(err), err
 	}
 	if in.Kind == store.KindStalker {
 		entries = stalkerEntries(p.ID, chans)
 	}
 	if entries, err = s.keepKnown(p, entries); err == nil && p.OnlyKnown && len(entries) == 0 {
-		err = errors.New("aucun flux de cette source ne correspond à une chaîne existante")
 		s.store.DeletePlaylist(p.ID)
-		writeErr(w, http.StatusBadRequest, err)
-		return
+		return none, http.StatusBadRequest, errors.New("aucun flux de cette source ne correspond à une chaîne existante")
 	}
 	if err != nil {
 		s.store.DeletePlaylist(p.ID)
-		fail(w, err)
-		return
+		return none, failStatus(err), err
 	}
 	if _, err := s.store.ReplaceEntries(p.ID, entries); err != nil {
 		s.store.DeletePlaylist(p.ID)
-		fail(w, err)
-		return
+		return none, failStatus(err), err
 	}
 	s.syncGuides(p, guides)
 	if in.Test != nil {
@@ -418,7 +442,7 @@ func (s *Server) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p, _ = s.store.GetPlaylist(p.ID)
-	writeJSON(w, http.StatusCreated, p)
+	return p, http.StatusCreated, nil
 }
 
 func (s *Server) handleUpdatePlaylist(w http.ResponseWriter, r *http.Request) {
@@ -548,6 +572,11 @@ func (s *Server) refresh(ctx context.Context, p store.Playlist) error {
 // keepKnown drops, for a playlist that asks for it, the streams whose name
 // is not the one of an existing channel ("TF1 FHD" is a stream of "TF1").
 func (s *Server) keepKnown(p store.Playlist, entries []m3u.Entry) ([]m3u.Entry, error) {
+	// Films and episodes first: they are most of what a provider lists,
+	// and tvhub only makes channels.
+	if !p.KeepVOD {
+		entries = slices.DeleteFunc(entries, func(e m3u.Entry) bool { return m3u.IsVOD(e.URL) })
+	}
 	if !p.OnlyKnown {
 		return entries, nil
 	}

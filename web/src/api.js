@@ -28,6 +28,10 @@ export const ui = reactive({
   activityEnded: 0, // bumped each time a background task ends
 })
 
+// Forum account used by the Scraper tab. Kept in memory only: it survives
+// a change of tab, not a reload of the page.
+export const forumLogin = reactive({ open: false, username: '', password: '' })
+
 let toastId = 0
 export function notify(message, type = 'ok') {
   const id = ++toastId

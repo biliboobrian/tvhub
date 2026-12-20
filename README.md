@@ -95,6 +95,10 @@ Tout est automatique :
 - **Association** : une chaîne est reliée au guide par son `tvg-id`. S'il est vide ou inconnu des guides, tvhub le retrouve par le nom (« FR: TF1 FHD » → `TF1.fr`). Il reste modifiable dans l'éditeur de chaîne, avec recherche dans les guides.
 - **Recherche** : un onglet cherche un flux par son nom dans toutes les playlists M3U et tous les boîtiers Stalker à la fois, avec les mêmes filtres (langue, résultat du test, qualité, débit, stabilité, utilisation) et les mêmes actions qu'à l'intérieur d'une playlist : tester, aperçu, créer une chaîne, ajouter comme source.
 - **Langue par défaut** : le sélecteur de la barre du haut restreint tvhub à une langue. Les listes de flux, la recherche, les tests et tous les imports (manuel, automatique, import général) ne gardent alors que les flux de cette langue ; ceux d'une autre langue ou de langue inconnue sont écartés. Les chaînes déjà créées ne sont pas modifiées.
+- **Chaînes en direct seulement** : les films et les épisodes de séries (adresses en `/movie/`, `/series/`, fichiers `.mp4`, `.mkv`…) que listent les fournisseurs ne sont pas enregistrés, sauf si la playlist le demande (« Garder aussi les films et séries »). Ils représentent souvent plus de 80 % d'un M3U.
+
+- **Scraper** : l'onglet du même nom lit une page web (ou le texte collé d'une page) et y relève les playlists M3U (liens `.m3u`, `get.php?username=…&password=…`, comptes Xtream) et les portails Stalker avec leurs adresses MAC. Sur un forum, les fichiers texte joints aux messages sont lus aussi (une liste d'adresses MAC nommée `portail.exemple_8080.txt` est rattachée à ce portail). Pour un sujet de forum phpBB ou XenForo réservé aux membres, l'identifiant et le mot de passe du forum peuvent être donnés : tvhub s'y connecte le temps de lire la page, sans les enregistrer. L'ajout tourne sur le serveur : il continue si l'onglet ou le navigateur est fermé, et l'onglet en montre l'état au retour. Les sources cochées sont ajoutées comme playlists, avec les mêmes options (chaînes existantes seulement, rafraîchissement, test).
+
 - **Import général** : l'onglet du même nom parcourt toutes les playlists M3U et Stalker box à la recherche des flux des chaînes déjà créées (même nom, une fois retirés qualité, langue et symboles), les teste et les ajoute comme sources à la chaîne de mêmes caractéristiques, sans créer de chaîne d'un nouveau nom. Le même critère existe comme filtre en parcourant une playlist, et comme option à l'ajout d'une playlist (« ne garder que les flux des chaînes déjà présentes »). Un flux non testé ne peut pas être ajouté à une chaîne.
 - **Numéros** : quatre chiffres, calculés et jamais saisis. Les trois premiers désignent le nom de la chaîne (à partir de 100, partagés par toutes les chaînes de ce nom), le quatrième la qualité : 1 pour la meilleure proposée (format, puis images par seconde, puis débit). Première de la liste, TF1 donne `1001` TF1 FHD 50ips, `1002` TF1 FHD 25ips, `1003` TF1 HD. Seules les chaînes publiées dans le M3U comptent : en désactiver une recalcule les numéros, sans trou. L'ordre des noms se règle par le « rang dans la liste » de l'éditeur. Dans le M3U, le nom est suivi de ce qui distingue la chaîne des autres du même nom, et de rien d'autre.
 - **Logos** : le logo vient d'abord du catalogue public [tv-logo/tv-logos](https://github.com/tv-logo/tv-logos) (liste lue sur GitHub une fois par semaine, gardée dans `data/logos.json` ; `LOGO_CATALOG=off` le désactive), cherché par nom épuré et par langue. À défaut, une chaîne reliée à un guide prend le logo de ce guide (celui sur lequel le plus de guides s'accordent), si bien que toutes les chaînes de même nom ont le même logo, quel que soit le fournisseur de leurs flux. Une chaîne inconnue des guides garde le logo de son flux s'il est utilisable (URL `http(s)` complète) ; les chemins relatifs des M3U, qui ne mènent nulle part, sont écartés. Un logo saisi à la main dans l'éditeur n'est jamais remplacé ; vidé, il suit de nouveau le guide.
@@ -162,6 +166,7 @@ go test ./...
 |---|---|
 | `cmd/tvhub` | Point d'entrée. |
 | `internal/m3u` | Analyseur de playlists M3U. |
+| `internal/scrape` | Repère les playlists M3U et les portails Stalker dans le texte d'une page web. |
 | `internal/stalker` | Client des portails Stalker / Ministra (connexion par MAC, chaînes, liens de lecture). |
 | `internal/epg` | Lecture des guides XMLTV, rapprochement des noms de chaînes. |
 | `internal/probe` | Test d'un flux : mesure, notation, profil (format, codec, images/s, débit, langue) et nom épuré. |
@@ -178,6 +183,7 @@ go test ./...
 | GET | `/stream/{id}.ts` | Flux MPEG-TS d'une chaîne |
 | GET/POST | `/api/playlists` | Lister / ajouter (`{name, url}` ou `{name, content}`) |
 | POST | `/api/playlists` | Ajouter un portail Stalker : `{kind: "stalker", name, url, mac}` |
+| POST | `/api/scrape` | Lire une page (`{url}`, et `login: {username, password}` pour un forum phpBB ou XenForo) ou un texte (`{text}`) : renvoie les M3U et portails Stalker trouvés, sans rien ajouter |
 | PUT/DELETE | `/api/playlists/{id}` | Modifier / supprimer |
 | POST | `/api/playlists/{id}/refresh` | Re-télécharger |
 | GET | `/api/playlists/{id}/entries?q=&group=&limit=&offset=` | Flux d'une playlist |

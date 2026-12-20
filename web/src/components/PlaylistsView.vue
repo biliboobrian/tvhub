@@ -25,7 +25,7 @@ const browsing = computed(() => (props.id != null && !props.action && playlists.
 const busy = ref(null) // id being refreshed, or 'form'
 const progress = ref('') // "2 / 5" while several playlists are being added
 
-const form = reactive({ open: false, id: null, name: '', url: '', mac: '', only_known: false, refresh_hours: 0, content: '', fileName: '', files: [], test: false, parallel: 3, seconds: 10, autoAdd: false, min: 'good', sort: true })
+const form = reactive({ open: false, id: null, name: '', url: '', mac: '', only_known: false, keep_vod: false, refresh_hours: 0, content: '', fileName: '', files: [], test: false, parallel: 3, seconds: 10, autoAdd: false, min: 'good', sort: true })
 
 async function load() {
   const list = await attempt(() => api.get('/api/playlists'))
@@ -57,7 +57,7 @@ const jobOf = (p) => ui.activity.find((a) => a.kind === 'test' && a.playlist_id 
 function openForm(p = null) {
   Object.assign(form, {
     open: true, id: p?.id ?? null, name: p?.name ?? '', url: p?.url ?? '', mac: p?.mac ?? '',
-    only_known: p?.only_known ?? false, refresh_hours: p?.refresh_hours ?? 0, content: '', fileName: '', files: [],
+    only_known: p?.only_known ?? false, keep_vod: p?.keep_vod ?? false, refresh_hours: p?.refresh_hours ?? 0, content: '', fileName: '', files: [],
   })
 }
 
@@ -113,7 +113,7 @@ async function submit() {
     progress.value = `${i + 1} / ${items.length}`
     const name = items.length === 1 ? form.name || it.label : unique(form.name ? `${form.name} – ${it.label}` : it.label)
     try {
-      const body = { kind: props.kind, mac: form.mac, only_known: form.only_known, name, url: it.url || '', refresh_hours: it.url ? Number(form.refresh_hours) || 0 : 0, content: it.file ? await it.file.text() : '' }
+      const body = { kind: props.kind, mac: form.mac, only_known: form.only_known, keep_vod: form.keep_vod, name, url: it.url || '', refresh_hours: it.url ? Number(form.refresh_hours) || 0 : 0, content: it.file ? await it.file.text() : '' }
       if (test) body.test = test
       done.push(await api.post('/api/playlists', body))
     } catch (e) {
@@ -135,7 +135,7 @@ async function submit() {
 
 async function save() {
   busy.value = 'form'
-  const body = { name: form.name, url: form.url, mac: form.mac, only_known: form.only_known, refresh_hours: Number(form.refresh_hours) || 0, content: form.content }
+  const body = { name: form.name, url: form.url, mac: form.mac, only_known: form.only_known, keep_vod: form.keep_vod, refresh_hours: Number(form.refresh_hours) || 0, content: form.content }
   const p = await attempt(() => api.put(`/api/playlists/${form.id}`, body))
   busy.value = null
   if (!p) return
@@ -256,6 +256,7 @@ onMounted(load)
             {{ date(p.last_refresh) }}
             <div v-if="p.refresh_hours" class="muted small">auto : toutes les {{ p.refresh_hours }} h</div>
             <div v-if="p.only_known" class="muted small">chaînes existantes seulement</div>
+            <div v-if="p.keep_vod" class="muted small">films et séries gardés</div>
           </td>
           <td class="actions">
             <button class="btn primary" @click="router.push({ name: `${tab}-browse`, params: { id: p.id } })">Parcourir</button>
@@ -309,6 +310,12 @@ onMounted(load)
           </label>
           <p v-if="form.only_known" class="muted small span2">
             {{ form.id == null ? 'Les autres flux ne seront pas importés.' : 'Appliqué au prochain rafraîchissement : les autres flux seront retirés de la liste.' }}
+          </p>
+          <label v-if="!stalker" class="check span2" title="Les fournisseurs listent souvent bien plus de films et d’épisodes que de chaînes. tvhub ne fait que des chaînes : par défaut, ils ne sont pas enregistrés.">
+            <input v-model="form.keep_vod" type="checkbox" /> Garder aussi les films et séries (VOD)
+          </label>
+          <p v-if="form.keep_vod && !stalker" class="muted small span2">
+            La liste des flux sera bien plus longue, et les imports, tests et recherches plus lents.<template v-if="form.id != null"> Appliqué au prochain rafraîchissement.</template>
           </p>
           <template v-if="form.id == null">
             <label class="check span2"><input v-model="form.test" type="checkbox" /> Tester les flux après l’import (débit réel, qualité, stabilité)</label>

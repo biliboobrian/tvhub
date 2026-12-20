@@ -121,6 +121,12 @@ async function copyUrl() {
           <span class="muted">{{ a.job.limit }} en parallèle<template v-if="eta(a.job)"> · {{ eta(a.job) }}</template></span>
         </template>
       </template>
+      <template v-else-if="a.kind === 'scrape'">
+        <strong>Import depuis « {{ a.name || 'texte collé' }} »</strong>
+        <div class="progress"><span :style="{ width: ((a.done || 0) / a.total) * 100 + '%' }"></span></div>
+        <span>{{ a.done || 0 }} / {{ a.total }}</span>
+        <RouterLink :to="{ name: 'scrape' }" class="muted">voir le détail</RouterLink>
+      </template>
       <template v-else>
         <strong>Guide TV « {{ a.name }} »</strong>
         <span class="muted">téléchargement et lecture des programmes…</span>
