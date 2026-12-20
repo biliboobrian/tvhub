@@ -13,6 +13,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,8 +130,29 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("route inconnue"))
 	}))
-	mux.Handle("/", s.auth(http.FileServer(http.Dir(s.cfg.WebDir)).ServeHTTP))
+	mux.Handle("/", s.auth(s.handleWeb()))
 	return mux
+}
+
+// handleWeb serves the management interface. Its screens have addresses of
+// their own (/chaines/12, /playlists/3…) that only the interface knows how
+// to read: they all get its page, which shows the right screen. A missing
+// file, recognised by its extension, stays a 404.
+func (s *Server) handleWeb() http.HandlerFunc {
+	files := http.FileServer(http.Dir(s.cfg.WebDir))
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			files.ServeHTTP(w, r)
+			return
+		}
+		name := path.Clean("/" + r.URL.Path)
+		if st, err := os.Stat(filepath.Join(s.cfg.WebDir, filepath.FromSlash(name))); (err != nil || st.IsDir()) && path.Ext(name) == "" {
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFile(w, r, filepath.Join(s.cfg.WebDir, "index.html"))
+			return
+		}
+		files.ServeHTTP(w, r)
+	}
 }
 
 // ---------------------------------------------------------------- helpers

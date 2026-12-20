@@ -1,17 +1,27 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { api, attempt, notify, ui } from '../api.js'
 import EntryBrowser from './EntryBrowser.vue'
 
 // 'm3u' lists the M3U playlists, 'stalker' the Stalker portals: both are
 // browsed, tested and imported the same way.
-const props = defineProps({ kind: { type: String, default: 'm3u' } })
+// The address says what is open: `id` alone browses the streams of a
+// playlist, `action` opens the form ('add', or 'edit' with an id).
+const props = defineProps({
+  kind: { type: String, default: 'm3u' },
+  id: { type: Number, default: null },
+  action: { type: String, default: '' },
+})
+const router = useRouter()
+const tab = computed(() => (props.kind === 'stalker' ? 'stalker' : 'playlists'))
+const goList = () => router.push({ name: tab.value })
 const stalker = computed(() => props.kind === 'stalker')
 const mine = (list) => list.filter((p) => (p.kind || 'm3u') === props.kind)
 
 const playlists = ref([])
 const loaded = ref(false)
-const browsing = ref(null)
+const browsing = computed(() => (props.id != null && !props.action && playlists.value.find((p) => p.id === props.id)) || null)
 const busy = ref(null) // id being refreshed, or 'form'
 const progress = ref('') // "2 / 5" while several playlists are being added
 
@@ -118,9 +128,9 @@ async function submit() {
     notify(done.length === 1 ? `${stalker.value ? 'Portail ajouté' : 'Playlist importée'} : ${streams.toLocaleString('fr-FR')} flux` : `${done.length} playlists importées : ${streams.toLocaleString('fr-FR')} flux`)
   }
   for (const f of failed) notify(f, 'error')
-  if (!failed.length) form.open = false
-  else Object.assign(form, { url: '', files: [], content: '', fileName: '' }) // keep the form open on what failed
-  if (test && done.length === 1 && !failed.length) browsing.value = done[0] // show the test running
+  if (failed.length) Object.assign(form, { url: '', files: [], content: '', fileName: '' }) // keep the form open on what failed
+  else if (test && done.length === 1) router.push({ name: `${tab.value}-browse`, params: { id: done[0].id } }) // show the test running
+  else goList()
 }
 
 async function save() {
@@ -130,8 +140,8 @@ async function save() {
   busy.value = null
   if (!p) return
   notify(stalker.value ? 'Portail enregistré' : 'Playlist enregistrée')
-  form.open = false
-  load()
+  await load()
+  goList()
 }
 
 async function refresh(p) {
@@ -161,18 +171,33 @@ function stableLevel(p) {
 
 const date = (ts) => (ts ? new Date(ts * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—')
 
+// Opens what the address names, once the playlists are known.
+watch([() => props.id, () => props.action, loaded], ([id, action], old) => {
+  if (!loaded.value) return
+  const p = id == null ? null : playlists.value.find((x) => x.id === id)
+  if (id != null && !p) {
+    notify(stalker.value ? 'Ce portail n’existe pas' : 'Cette playlist n’existe pas', 'error')
+    router.replace({ name: tab.value })
+    return
+  }
+  if (action === 'add') openForm()
+  else if (action === 'edit') openForm(p)
+  else form.open = false
+  if (id == null && old && old[0] != null && !old[1]) load() // back from the streams of a playlist
+})
+
 onMounted(load)
 </script>
 
 <template>
-  <EntryBrowser v-if="browsing" :playlist="browsing" @back="browsing = null; load()" />
+  <EntryBrowser v-if="browsing" :key="browsing.id" :playlist="browsing" @back="goList" />
 
-  <section v-else>
+  <section v-else-if="id == null || action">
     <div class="section-head">
       <h1>{{ stalker ? 'Portails Stalker' : 'Playlists M3U' }} <span class="count" v-if="playlists.length">{{ playlists.length }}</span></h1>
       <span class="muted">{{ stalker ? 'Les portails Stalker (boîtiers MAG) de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.' : 'Les M3U de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.' }}</span>
       <span class="spacer"></span>
-      <button class="btn primary" @click="openForm()">{{ stalker ? 'Ajouter un portail' : 'Ajouter une playlist' }}</button>
+      <button class="btn primary" @click="router.push({ name: `${tab}-add` })">{{ stalker ? 'Ajouter un portail' : 'Ajouter une playlist' }}</button>
     </div>
 
     <p v-if="loaded && !playlists.length" class="empty">{{ stalker ? 'Aucun portail. Ajoutez-en un avec son URL et l’adresse MAC de votre abonnement.' : 'Aucune playlist. Ajoutez un M3U par URL ou depuis un fichier.' }}</p>
@@ -233,23 +258,23 @@ onMounted(load)
             <div v-if="p.only_known" class="muted small">chaînes existantes seulement</div>
           </td>
           <td class="actions">
-            <button class="btn primary" @click="browsing = p">Parcourir</button>
+            <button class="btn primary" @click="router.push({ name: `${tab}-browse`, params: { id: p.id } })">Parcourir</button>
             <button v-if="p.url" class="btn" :disabled="busy === p.id" @click="refresh(p)">
               {{ busy === p.id ? 'Rafraîchissement…' : 'Rafraîchir' }}
             </button>
-            <button class="btn" @click="openForm(p)">Modifier</button>
+            <button class="btn" @click="router.push({ name: `${tab}-edit`, params: { id: p.id } })">Modifier</button>
             <button class="btn danger" @click="remove(p)">Supprimer</button>
           </td>
         </tr>
       </tbody>
     </table>
 
-    <div v-if="form.open" class="backdrop" @click.self="form.open = false">
+    <div v-if="form.open" class="backdrop" @click.self="goList">
       <div class="modal" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h2 v-if="stalker">{{ form.id == null ? 'Ajouter un portail Stalker' : 'Modifier le portail' }}</h2>
           <h2 v-else>{{ form.id == null ? 'Ajouter une playlist M3U' : 'Modifier la playlist' }}</h2>
-          <button class="btn ghost" @click="form.open = false">Fermer</button>
+          <button type="button" class="btn ghost" @click="goList">Fermer</button>
         </div>
         <form class="grid" @submit.prevent="submit">
           <label class="span2">

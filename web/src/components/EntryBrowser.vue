@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, attempt, notify, play, ui } from '../api.js'
 import { QUALITIES, VERDICTS, codecs, langLabel, mbps, profileLabel, quality, summary, when } from '../tests.js'
 
@@ -17,18 +18,26 @@ const ALL = '\u0000all'
 const PAGE_SIZES = [50, 100, 200, 500]
 const pageSize = ref(100)
 
+// The search, its filters and the page are part of the address: a reload
+// or a shared link shows the same streams.
+const route = useRoute()
+const router = useRouter()
+const fromUrl = (key, fallback = '') => (typeof route.query[key] === 'string' ? route.query[key] : fallback)
+const screen = route.name // filters are only read and written on this screen
+const MEASURES = ['quality', 'codec', 'bitrate', 'stability', 'imported']
+
 const items = ref([])
 const total = ref(0)
 const groups = ref([])
 const channels = ref([])
-const q = ref('')
-const group = ref(ALL)
-const verdict = ref('')
-const lang = ref(ALL)
+const q = ref(fromUrl('q'))
+const group = ref(fromUrl('groupe', ALL))
+const verdict = ref(fromUrl('verdict'))
+const lang = ref(fromUrl('langue', ALL))
 const languages = ref([]) // [{ lang, count }], '' = unknown
 // Filters on what the tests measured, and on what is already imported.
-const measures = reactive({ quality: '', codec: '', bitrate: '', stability: '', imported: '' })
-const page = ref(0)
+const measures = reactive(Object.fromEntries(MEASURES.map((k) => [k, fromUrl(k)])))
+const page = ref(Math.max(0, (parseInt(fromUrl('page'), 10) || 1) - 1))
 const selected = reactive(new Set()) // entry ids, kept across pages and filters
 const target = ref('') // channel receiving the sources
 const busy = ref(false)
@@ -74,6 +83,29 @@ function filterParams(extra = {}) {
 /** Filters the test endpoint cannot apply by itself. */
 const advanced = computed(() => lang.value !== ALL || Object.values(measures).some(Boolean))
 const filtered = computed(() => advanced.value || q.value.trim() !== '' || group.value !== ALL || verdict.value !== '')
+
+/** What the address says of the filters and of the page. */
+function urlQuery() {
+  const out = {}
+  if (q.value.trim()) out.q = q.value.trim()
+  if (group.value !== ALL) out.groupe = group.value
+  if (verdict.value) out.verdict = verdict.value
+  if (lang.value !== ALL) out.langue = lang.value
+  for (const k of MEASURES) if (measures[k]) out[k] = measures[k]
+  if (page.value) out.page = String(page.value + 1)
+  return out
+}
+const same = (a, b) => Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => a[k] === b[k])
+watch([q, group, verdict, lang, measures, page], () => {
+  const query = urlQuery()
+  if (route.name === screen && !same(query, route.query)) router.replace({ query })
+})
+// The tab clicked again: its address has no filter left, neither has the list.
+watch(() => route.query, (query) => {
+  if (route.name !== screen || Object.keys(query).length || same(urlQuery(), {})) return
+  resetFilters()
+  page.value = 0
+})
 
 function resetFilters() {
   q.value = ''

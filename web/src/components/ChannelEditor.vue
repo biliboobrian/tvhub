@@ -1,10 +1,10 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { api, attempt, notify } from '../api.js'
 import { BITRATES, CODECS, FRAME_RATES, LANGS, QUALITIES, VERDICTS, bitrateLabel, summary, when } from '../tests.js'
 
 const props = defineProps({ channelId: { type: Number, default: null } })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'created'])
 
 const id = ref(props.channelId)
 const form = reactive({ name: '', position: 0, logo: '', group: '', tvg_id: '', enabled: true, quality: '', codec: '', fps: 0, bitrate: '', lang: '' })
@@ -35,11 +35,18 @@ function apply(channel) {
   sources.value = channel.sources.map((s) => ({ ...s }))
 }
 
-onMounted(async () => {
+async function open() {
   if (id.value == null) return
   const channel = await attempt(() => api.get(`/api/channels/${id.value}`))
   if (channel) apply(channel)
   else emit('close')
+}
+onMounted(open)
+// The address may name another channel while the editor is open.
+watch(() => props.channelId, (now) => {
+  if (now == null || now === id.value) return
+  id.value = now
+  open()
 })
 
 async function save() {
@@ -50,6 +57,7 @@ async function save() {
   saving.value = false
   if (!channel) return
   apply(channel)
+  if (creating) emit('created', channel.id) // the address now names the channel
   notify(creating ? 'Chaîne créée : ajoutez-lui des sources' : 'Chaîne enregistrée')
 }
 

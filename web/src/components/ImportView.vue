@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, attempt, notify, ui } from '../api.js'
 
-defineEmits(['go-channels'])
 
 // Every playlist and portal, seen through the channels that already exist.
 const rows = ref([])
@@ -77,7 +76,7 @@ onBeforeUnmount(() => clearInterval(timer))
     <div class="section-head">
       <h1>Import général</h1>
       <span class="spacer"></span>
-      <button class="btn" @click="$emit('go-channels')">Voir les chaînes</button>
+      <button class="btn" @click="$router.push({ name: 'channels' })">Voir les chaînes</button>
     </div>
     <p class="muted">
       Cherche, dans toutes vos playlists M3U et Stalker box, les flux des chaînes que vous avez déjà créées, les teste et les ajoute comme

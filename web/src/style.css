@@ -45,12 +45,13 @@ p { margin: 6px 0; }
 .brand { font-size: 20px; font-weight: 750; letter-spacing: -.02em; }
 .brand span { color: var(--accent); }
 .topbar nav { display: flex; gap: 4px; }
-.topbar nav button {
+.topbar nav a {
+  text-decoration: none;
   background: none; border: 0; color: var(--muted); font: inherit; font-weight: 600;
   padding: 8px 14px; border-radius: var(--radius); cursor: pointer;
 }
-.topbar nav button:hover { color: var(--text); background: var(--panel-2); }
-.topbar nav button.active { color: var(--text); background: var(--panel-2); box-shadow: inset 0 -2px 0 var(--accent); }
+.topbar nav a:hover { color: var(--text); background: var(--panel-2); }
+.topbar nav a.active { color: var(--text); background: var(--panel-2); box-shadow: inset 0 -2px 0 var(--accent); }
 .lang-setting { margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .lang-setting label { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .output { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -131,7 +132,7 @@ input:disabled { opacity: .5; }
 .table td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 .table tbody tr:last-child td { border-bottom: 0; }
 .table tbody tr:hover { background: var(--panel-2); }
-.table tr.off td:not(.actions):not(.group-cell) { opacity: .5; }
+.table tr.off td:not(.actions):not(.group-cell):not(.check) { opacity: .5; }
 .table tr.selected { background: rgba(91, 140, 255, .1); }
 .channel-group .group-cell { vertical-align: top; }
 /* One block per channel name: a full-width rule between names, a discreet
@@ -141,6 +142,12 @@ input:disabled { opacity: .5; }
 .table tbody.channel-group tr + tr td { border-top: 1px dashed var(--line); }
 .table tbody.channel-group .group-cell { background: var(--panel-2); }
 .table tbody.channel-group:hover .group-cell { background: #252c3a; }
+.table .grip { cursor: grab; color: var(--muted); margin-right: 6px; user-select: none; }
+.table .grip:hover { color: var(--text); }
+.table tbody.channel-group.dragging { opacity: .4; }
+.table tbody.channel-group.drop-before tr:first-child td { box-shadow: inset 0 3px 0 var(--accent); }
+.table tbody.channel-group.drop-after tr:last-child td,
+.table tbody.channel-group.drop-after .group-cell { box-shadow: inset 0 -3px 0 var(--accent); }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .table .check { width: 36px; }
 .table .logo { width: 56px; }

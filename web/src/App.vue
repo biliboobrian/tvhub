@@ -1,25 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, attempt, notify, ui } from './api.js'
-import ChannelsView from './components/ChannelsView.vue'
-import PlaylistsView from './components/PlaylistsView.vue'
-import StatusView from './components/StatusView.vue'
-import EpgView from './components/EpgView.vue'
-import ImportView from './components/ImportView.vue'
-import EntryBrowser from './components/EntryBrowser.vue'
 import PlayerModal from './components/PlayerModal.vue'
 import { LANGS } from './tests.js'
-
-const tabs = [
-  { id: 'channels', label: 'Chaînes' },
-  { id: 'playlists', label: 'Playlists M3U' },
-  { id: 'stalker', label: 'Stalker' },
-  { id: 'search', label: 'Recherche' },
-  { id: 'import', label: 'Import général' },
-  { id: 'epg', label: 'Guide TV' },
-  { id: 'status', label: 'Flux actifs' },
-]
-const tab = ref('channels')
+import { tabs } from './router.js'
 
 let activityTimer = null
 
@@ -95,9 +79,9 @@ async function copyUrl() {
   <header class="topbar">
     <div class="brand">tv<span>hub</span></div>
     <nav>
-      <button v-for="t in tabs" :key="t.id" :class="{ active: tab === t.id }" @click="tab = t.id">
+      <RouterLink v-for="t in tabs" :key="t.id" :to="{ name: t.id }" :class="{ active: $route.meta.tab === t.id }">
         {{ t.label }}
-      </button>
+      </RouterLink>
     </nav>
     <div class="lang-setting" title="Avec une langue par défaut, les listes, les recherches, les tests et les imports ne gardent que les flux de cette langue. Les flux de langue inconnue sont écartés aussi.">
       <label for="default-lang">Langue par défaut</label>
@@ -114,14 +98,12 @@ async function copyUrl() {
     </div>
   </header>
 
-  <main :key="ui.info.default_lang || ''">
-    <ChannelsView v-if="tab === 'channels'" @go-playlists="tab = 'playlists'" />
-    <PlaylistsView v-else-if="tab === 'playlists'" key="m3u" kind="m3u" />
-    <PlaylistsView v-else-if="tab === 'stalker'" key="stalker" kind="stalker" />
-    <EntryBrowser v-else-if="tab === 'search'" />
-    <ImportView v-else-if="tab === 'import'" @go-channels="tab = 'channels'" />
-    <EpgView v-else-if="tab === 'epg'" />
-    <StatusView v-else />
+  <main>
+    <!-- One view per tab, kept while its own routes change; a new default
+         language reads everything again. -->
+    <RouterView v-slot="{ Component, route }">
+      <component :is="Component" :key="`${route.meta.tab}|${ui.info.default_lang || ''}`" />
+    </RouterView>
   </main>
 
   <PlayerModal v-if="ui.player" :title="ui.player.title" :url="ui.player.url" @close="ui.player = null" />
