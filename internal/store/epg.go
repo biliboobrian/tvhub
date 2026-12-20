@@ -428,14 +428,20 @@ func (s *Store) ReplaceEPGProgrammes(sourceID int64, progs []epg.Programme, want
 type EPGChannel struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Programmes the guides hold for this channel, at most; negative when
+	// they were never counted.
+	Programmes int    `json:"programmes"`
+	Guides     string `json:"guides"` // names of the guides describing it, comma separated
 }
 
 // SearchEPGChannels finds guide channels by name or id, for manual matching.
 func (s *Store) SearchEPGChannels(q string, limit int) ([]EPGChannel, error) {
 	like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	rows, err := s.db.Query(`SELECT xmltv_id, MIN(name) FROM epg_channels
-		WHERE name LIKE ? ESCAPE '\' OR xmltv_id LIKE ? ESCAPE '\'
-		GROUP BY xmltv_id ORDER BY LENGTH(MIN(name)), xmltv_id LIMIT ?`, like, like, limit)
+	// The channels that have programmes first: they are the ones worth picking.
+	rows, err := s.db.Query(`SELECT ec.xmltv_id, MIN(ec.name), MAX(ec.programmes), GROUP_CONCAT(DISTINCT g.name)
+		FROM epg_channels ec JOIN epg_sources g ON g.id = ec.source_id
+		WHERE ec.name LIKE ? ESCAPE '\' OR ec.xmltv_id LIKE ? ESCAPE '\'
+		GROUP BY ec.xmltv_id ORDER BY MAX(ec.programmes) > 0 DESC, LENGTH(MIN(ec.name)), ec.xmltv_id LIMIT ?`, like, like, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +449,7 @@ func (s *Store) SearchEPGChannels(q string, limit int) ([]EPGChannel, error) {
 	out := []EPGChannel{}
 	for rows.Next() {
 		var c EPGChannel
-		if err := rows.Scan(&c.ID, &c.Name); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Programmes, &c.Guides); err != nil {
 			return nil, err
 		}
 		out = append(out, c)

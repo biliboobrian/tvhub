@@ -168,6 +168,22 @@ input:disabled { opacity: .5; }
 .scrape-form textarea { flex: 1; resize: vertical; }
 .scrape-login { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; min-height: 36px; }
 .scrape-login label.check { display: inline-flex; align-items: center; gap: 8px; }
+.guide-id > label { display: block; margin-bottom: 5px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.guide-id .row { display: flex; gap: 8px; }
+.guide-id .row input { flex: 1; min-width: 0; }
+.guide-picker { margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.guide-picker input { width: 100%; }
+.guide-picker ul { list-style: none; margin: 8px 0 0; padding: 0; max-height: 260px; overflow-y: auto; }
+.guide-picker li button {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 8px;
+  background: none; border: 0; border-radius: 6px; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.guide-picker li button:hover { background: var(--panel-2); }
+.guide-picker li button.current { box-shadow: inset 2px 0 0 var(--accent); background: var(--panel-2); }
+.guide-picker .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guide-picker .guides { margin-left: auto; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.guide-picker p { margin: 8px 0 0; }
+.scrape-banned { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .scrape-title { font-size: 16px; margin: 20px 0 8px; }
 .table .scrape-url { max-width: 620px; }
 .table .mono { font-family: ui-monospace, Consolas, monospace; }

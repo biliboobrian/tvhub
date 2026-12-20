@@ -51,6 +51,30 @@ func main() {
 		BufferTime:        cfg.BufferTime,
 		SwitchAfter:       cfg.SwitchAfter,
 		ReconnectTimeout:  cfg.ReconnectTimeout,
+		// A source that gives nothing while another one of its channel
+		// plays goes to the end of the list, and is removed when it has
+		// failed too many times in a row.
+		OnSource: func(src stream.Source, ok bool) {
+			if src.ID == 0 { // a preview, not the source of a channel
+				return
+			}
+			if ok {
+				if err := st.SourceWorked(src.ID); err != nil {
+					log.Printf("source %d: %v", src.ID, err)
+				}
+				return
+			}
+			was, removed, err := st.SourceFailed(src.ID)
+			switch {
+			case errors.Is(err, store.ErrNotFound): // removed meanwhile
+			case err != nil:
+				log.Printf("source %d: %v", src.ID, err)
+			case removed:
+				log.Printf("source %d (%s) removed from channel %d: it did not answer %d times in a row", src.ID, src.Label, was.ChannelID, was.Fails)
+			default:
+				log.Printf("source %d (%s) did not answer (%d/%d): moved to the end of channel %d", src.ID, src.Label, was.Fails, store.MaxSourceFails, was.ChannelID)
+			}
+		},
 	})
 	srv := api.New(cfg, st, mgr, links)
 

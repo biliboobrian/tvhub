@@ -11,18 +11,35 @@ const form = reactive({ name: '', position: 0, logo: '', group: '', tvg_id: '', 
 const sources = ref([])
 const added = reactive({ label: '', url: '' })
 const saving = ref(false)
-const guideChannels = ref([]) // suggestions for the guide id
+// Picker of the guide channel: a search in every guide, by name or id.
+const guide = reactive({ open: false, q: '', list: [], loading: false })
 let guideSearch = null
 
-function searchGuide(q) {
+function searchGuide() {
   clearTimeout(guideSearch)
+  guide.loading = true
   guideSearch = setTimeout(async () => {
+    const q = guide.q.trim()
     try {
-      guideChannels.value = await api.get(`/api/epg/channels?q=${encodeURIComponent(q)}`)
+      const list = await api.get(`/api/epg/channels?q=${encodeURIComponent(q)}`)
+      if (q === guide.q.trim()) guide.list = list
     } catch {
-      guideChannels.value = []
+      guide.list = []
     }
+    guide.loading = false
   }, 200)
+}
+
+function openGuide() {
+  guide.open = !guide.open
+  if (!guide.open) return
+  guide.q = form.name
+  searchGuide()
+}
+
+function pickGuide(id) {
+  form.tvg_id = id
+  guide.open = false
 }
 
 function apply(channel) {
@@ -92,7 +109,7 @@ async function addSource() {
 </script>
 
 <template>
-  <div class="backdrop" @click.self="emit('close')">
+  <div class="backdrop">
     <div class="modal wide" role="dialog" aria-modal="true">
       <div class="modal-head">
         <h2>{{ id == null ? 'Nouvelle chaîne' : 'Modifier la chaîne' }}</h2>
@@ -104,13 +121,29 @@ async function addSource() {
         <label title="Place de ce nom de chaîne dans la liste, partagée par toutes les chaînes du même nom. Le numéro à quatre chiffres en découle : il ne compte que les chaînes publiées dans le M3U.">Rang dans la liste <input v-model="form.position" type="number" min="0" placeholder="en dernier" /></label>
         <label>Groupe <input v-model.trim="form.group" /></label>
         <label class="span2">Logo (URL) — laissé vide, il est repris du guide TV <input v-model.trim="form.logo" type="url" placeholder="https://…" /></label>
-        <label class="span2">
-          Identifiant du guide TV (tvg-id) — rempli automatiquement quand le nom est reconnu
-          <input v-model.trim="form.tvg_id" list="guide-channels" placeholder="Tapez le nom de la chaîne pour chercher dans les guides" @input="searchGuide(form.tvg_id)" @focus="searchGuide(form.tvg_id || form.name)" />
-          <datalist id="guide-channels">
-            <option v-for="g in guideChannels" :key="g.id" :value="g.id">{{ g.name }}</option>
-          </datalist>
-        </label>
+        <div class="span2 guide-id">
+          <label for="tvg-id">Identifiant du guide TV (tvg-id) — rempli automatiquement quand le nom est reconnu</label>
+          <div class="row">
+            <input id="tvg-id" v-model.trim="form.tvg_id" placeholder="Aucun guide associé" />
+            <button type="button" class="btn" :class="{ primary: guide.open }" @click="openGuide">{{ guide.open ? 'Fermer la liste' : 'Choisir dans les guides…' }}</button>
+            <button v-if="form.tvg_id" type="button" class="btn ghost" title="Ne plus associer cette chaîne à un guide" @click="form.tvg_id = ''">Aucun</button>
+          </div>
+          <div v-if="guide.open" class="guide-picker">
+            <input v-model="guide.q" type="search" placeholder="Nom ou identifiant de la chaîne dans les guides" aria-label="Chercher dans les guides" autofocus @input="searchGuide" @keydown.enter.prevent />
+            <ul v-if="guide.list.length">
+              <li v-for="g in guide.list" :key="g.id">
+                <button type="button" :class="{ current: g.id === form.tvg_id }" @click="pickGuide(g.id)">
+                  <strong>{{ g.name }}</strong>
+                  <span class="mono muted">{{ g.id }}</span>
+                  <span class="badge" :class="g.programmes > 0 ? 'ok' : ''" :title="g.programmes > 0 ? 'Programmes que le guide donne pour cette chaîne' : g.programmes === 0 ? 'Le guide connaît cette chaîne mais n’a aucun programme pour elle' : 'Pas encore compté : le guide est en cours de lecture'">{{ g.programmes > 0 ? `${g.programmes} programmes` : g.programmes === 0 ? 'aucun programme' : 'non compté' }}</span>
+                  <span class="muted small guides" :title="g.guides">{{ g.guides.split(',').length > 1 ? `${g.guides.split(',').length} guides` : g.guides }}</span>
+                </button>
+              </li>
+            </ul>
+            <p v-else class="muted small">{{ guide.loading ? 'Recherche…' : 'Aucune chaîne de ce nom dans vos guides. Ajoutez le guide du pays dans l’onglet Guide TV.' }}</p>
+            <p class="muted small">Enregistrez la chaîne pour appliquer le choix.</p>
+          </div>
+        </div>
         <label>
           Format
           <select v-model="form.quality">
@@ -189,6 +222,7 @@ async function addSource() {
             <span v-else-if="s.differs" class="warn-text">Caractéristiques différentes ({{ s.profile }}) : changera de chaîne à son prochain test</span>
           </template>
           <span v-else class="muted">Jamais testée</span>
+          <span v-if="s.fails" class="badge warn" title="La source n’a rien envoyé quand elle a été lue, alors qu’une autre source de la chaîne fonctionnait. Elle est passée en fin de liste ; au-delà de 3 échecs de suite, elle est retirée. Le compteur repart de zéro dès qu’elle rejoue.">{{ s.fails }} échec{{ s.fails > 1 ? 's' : '' }} de lecture sur 3</span>
         </div>
         </template>
 

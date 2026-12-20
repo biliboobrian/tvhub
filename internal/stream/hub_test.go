@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -341,6 +342,48 @@ func TestGiveUpWhenSourceNeverComesBack(t *testing.T) {
 			}
 		case <-deadline:
 			t.Fatal("hub never gave up")
+		}
+	}
+}
+
+// A source that gives nothing while another one plays is reported as
+// failed, and the one that plays as working; when no source answers,
+// nothing is reported: the fault may be ours.
+func TestReportsSources(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string][]bool{}
+	opts := testOpts()
+	opts.OnSource = func(s Source, ok bool) {
+		mu.Lock()
+		got[s.Label] = append(got[s.Label], ok)
+		mu.Unlock()
+	}
+	m := NewManager(func(ctx context.Context, s Source) (io.ReadCloser, error) {
+		if s.Label != "good" {
+			return nil, errors.New("boom")
+		}
+		return live(ctx, 'B'), nil
+	}, opts)
+	c, err := m.Subscribe("ch:1", "one", []Source{{Label: "bad"}, {Label: "good"}}, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFor(t, c, 500*time.Millisecond)
+	c.Close()
+	c, err = m.Subscribe("ch:2", "two", []Source{{Label: "dead1"}, {Label: "dead2"}}, "c")
+	if err == nil {
+		for range c.C() { // ends when the hub gives up
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got["bad"]) != 1 || got["bad"][0] || len(got["dead1"])+len(got["dead2"]) != 0 {
+		t.Errorf("reports: %v", got)
+	}
+	for _, ok := range got["good"] {
+		if !ok {
+			t.Errorf("the playing source was reported as failed: %v", got)
 		}
 	}
 }

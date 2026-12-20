@@ -33,6 +33,24 @@ const (
 	maxPages     = 500 // per genre, when the portal only lists channels page by page
 )
 
+// ErrNoChannels is returned by a portal that answers but gives nothing to
+// this MAC address: the server works, the subscription does not.
+var ErrNoChannels = errors.New("le portail ne propose aucune chaîne à cette adresse MAC (abonnement expiré ou MAC non autorisée ?)")
+
+// StatusError is the answer of a portal that is not a 200.
+type StatusError struct {
+	Code   int
+	Status string
+}
+
+func (e *StatusError) Error() string { return "HTTP " + e.Status }
+
+// Refused tells whether the portal turned the MAC address down (401, 403):
+// the server works, this subscription does not.
+func (e *StatusError) Refused() bool {
+	return e.Code == http.StatusUnauthorized || e.Code == http.StatusForbidden
+}
+
 var macRe = regexp.MustCompile(`^([0-9A-F]{2}:){5}[0-9A-F]{2}$`)
 
 // NormalizeMAC returns the MAC address as portals expect it (00:1A:79:AB:CD:EF).
@@ -169,7 +187,7 @@ func (c *Client) get(ctx context.Context, endpoint, token string, params url.Val
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %s", resp.Status)
+		return nil, &StatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	var out struct {
 		JS json.RawMessage `json:"js"`
@@ -354,7 +372,7 @@ func (c *Client) Channels(ctx context.Context) ([]Channel, error) {
 		if err != nil {
 			return nil, fmt.Errorf("liste des chaînes indisponible: %w", err)
 		}
-		return nil, errors.New("le portail ne propose aucune chaîne à cette adresse MAC (abonnement expiré ou MAC non autorisée ?)")
+		return nil, ErrNoChannels
 	}
 
 	origin := ""

@@ -118,6 +118,9 @@ type Source struct {
 	PlaylistID int64  `json:"playlist_id"` // 0 = added by hand
 	EntryKey   string `json:"-"`
 	Lang       string `json:"lang"` // language the stream was announced in, "" if unknown
+	// Fails counts the times in a row the source gave nothing when it was
+	// played while another one did: past MaxSourceFails it is removed.
+	Fails int `json:"fails"`
 
 	// Last test of this source's stream, kept with the source so that it
 	// outlives the playlist it came from.
@@ -348,7 +351,7 @@ func (s *Store) ReplaceEntries(playlistID int64, entries []m3u.Entry) (changed [
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`UPDATE sources SET test_result = '', test_score = -1, tested_at = 0
+	if _, err := tx.Exec(`UPDATE sources SET test_result = '', test_score = -1, tested_at = 0, fail_count = 0
 		WHERE playlist_id = ? AND entry_key != '' AND url != (SELECT e.url `+match+` LIMIT 1)`, playlistID); err != nil {
 		return nil, err
 	}
@@ -836,13 +839,13 @@ func (s *Store) GetEntry(id int64) (Entry, error) {
 
 // ----------------------------------------------------------------- channels
 
-const sourceCols = `id, channel_id, label, url, user_agent, priority, enabled, COALESCE(playlist_id, 0), entry_key, test_result, test_score, tested_at, lang`
+const sourceCols = `id, channel_id, label, url, user_agent, priority, enabled, COALESCE(playlist_id, 0), entry_key, test_result, test_score, tested_at, lang, fail_count`
 
 func scanSource(sc interface{ Scan(...any) error }) (Source, error) {
 	var src Source
 	var result string
 	err := sc.Scan(&src.ID, &src.ChannelID, &src.Label, &src.URL, &src.UserAgent, &src.Priority, &src.Enabled,
-		&src.PlaylistID, &src.EntryKey, &result, &src.Score, &src.TestedAt, &src.Lang)
+		&src.PlaylistID, &src.EntryKey, &result, &src.Score, &src.TestedAt, &src.Lang, &src.Fails)
 	if result != "" {
 		src.Test = json.RawMessage(result)
 	}
@@ -995,12 +998,53 @@ func (s *Store) UpdateSource(src Source) error {
 		test_result = CASE WHEN url = ? THEN test_result ELSE '' END,
 		test_score = CASE WHEN url = ? THEN test_score ELSE -1 END,
 		tested_at = CASE WHEN url = ? THEN tested_at ELSE 0 END,
+		fail_count = CASE WHEN url = ? THEN fail_count ELSE 0 END,
 		url = ? WHERE id = ?`,
-		src.Label, src.UserAgent, src.Enabled, src.URL, src.URL, src.URL, src.URL, src.URL, src.URL, src.ID))
+		src.Label, src.UserAgent, src.Enabled, src.URL, src.URL, src.URL, src.URL, src.URL, src.URL, src.URL, src.ID))
 }
 
 func (s *Store) DeleteSource(id int64) error {
 	return affected(s.db.Exec(`DELETE FROM sources WHERE id = ?`, id))
+}
+
+// MaxSourceFails is how many times in a row a source may fail to play
+// before it is removed from its channel.
+const MaxSourceFails = 3
+
+// SourceFailed records that a source gave nothing when it was played,
+// while another source of its channel did. The source goes to the end of
+// the list of its channel, so that it is no longer tried first; past
+// MaxSourceFails failures in a row, it is removed. It returns the source
+// as it was, and whether it was removed.
+func (s *Store) SourceFailed(id int64) (src Source, removed bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return src, false, err
+	}
+	defer tx.Rollback()
+	src, err = scanSource(tx.QueryRow(`SELECT `+sourceCols+` FROM sources WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return src, false, ErrNotFound
+	} else if err != nil {
+		return src, false, err
+	}
+	src.Fails++
+	if removed = src.Fails > MaxSourceFails; removed {
+		_, err = tx.Exec(`DELETE FROM sources WHERE id = ?`, id)
+	} else {
+		_, err = tx.Exec(`UPDATE sources SET fail_count = ?,
+			priority = (SELECT MAX(priority) + 1 FROM sources WHERE channel_id = ?) WHERE id = ?`, src.Fails, src.ChannelID, id)
+	}
+	if err != nil {
+		return src, false, err
+	}
+	return src, removed, tx.Commit()
+}
+
+// SourceWorked forgets the failures of a source that plays again.
+func (s *Store) SourceWorked(id int64) error {
+	_, err := s.db.Exec(`UPDATE sources SET fail_count = 0 WHERE id = ? AND fail_count > 0`, id)
+	return err
 }
 
 // ReorderSources sets the priority of the sources of a channel to the order of ids.

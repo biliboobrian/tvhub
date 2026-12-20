@@ -270,7 +270,7 @@ onMounted(load)
       </tbody>
     </table>
 
-    <div v-if="form.open" class="backdrop" @click.self="goList">
+    <div v-if="form.open" class="backdrop">
       <div class="modal" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h2 v-if="stalker">{{ form.id == null ? 'Ajouter un portail Stalker' : 'Modifier le portail' }}</h2>

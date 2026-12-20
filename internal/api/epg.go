@@ -284,7 +284,7 @@ func (s *Server) handleRefreshGuide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearchGuideChannels(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.SearchEPGChannels(strings.TrimSpace(r.URL.Query().Get("q")), 30)
+	list, err := s.store.SearchEPGChannels(strings.TrimSpace(r.URL.Query().Get("q")), 60)
 	if err != nil {
 		fail(w, err)
 		return

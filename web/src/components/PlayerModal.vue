@@ -47,7 +47,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="backdrop" @click.self="emit('close')">
+  <div class="backdrop">
     <div class="modal player" role="dialog" aria-modal="true">
       <div class="modal-head">
         <h2>{{ title }}</h2>

@@ -13,7 +13,7 @@ const router = useRouter()
 const input = ref(typeof route.query.url === 'string' ? route.query.url : '')
 const scanning = ref(false)
 const starting = ref(false)
-const session = ref({ source: '', scanned: false, rows: [], files: 0, denied: 0, running: false, done: 0, total: 0 })
+const session = ref({ source: '', scanned: false, rows: [], files: 0, denied: 0, running: false, done: 0, total: 0, banned: [] })
 const selected = reactive(new Set())
 const opts = reactive({ only_known: false, refresh_hours: 0, test: false, parallel: 3, seconds: 10 })
 let timer = null
@@ -55,7 +55,8 @@ function finished() {
   const streams = rows.value.reduce((n, r) => n + (r.state === 'done' ? r.streams : 0), 0)
   const done = count('done')
   const failed = count('failed')
-  if (done) notify(`${done} source(s) ajoutée(s) : ${streams.toLocaleString('fr-FR')} flux${failed ? ` · ${failed} en échec` : ''}`)
+  const skipped = count('skipped')
+  if (done) notify(`${done} source(s) ajoutée(s) : ${streams.toLocaleString('fr-FR')} flux${failed ? ` · ${failed} en échec` : ''}${skipped ? ` · ${skipped} ignorée(s), serveur banni` : ''}`)
   else notify('Aucune source n’a pu être ajoutée : voir le détail dans la liste', 'error')
   for (const r of rows.value) if (!addable(r)) selected.delete(r.key)
 }
@@ -168,13 +169,13 @@ onBeforeUnmount(() => clearTimeout(timer))
         <span class="spinner"></span>
         <strong>Import en cours : {{ session.done }} / {{ session.total }}</strong>
         <div class="progress"><span :style="{ width: (session.done / session.total) * 100 + '%' }"></span></div>
-        <span class="muted small">{{ count('done') }} ajoutée(s) · {{ count('failed') }} en échec. L’import continue si vous quittez cette page.</span>
+        <span class="muted small">{{ count('done') }} ajoutée(s) · {{ count('failed') }} en échec<template v-if="count('skipped')"> · {{ count('skipped') }} ignorée(s)</template>. L’import continue si vous quittez cette page.</span>
         <span class="spacer"></span>
         <button class="btn danger" @click="cancel">Arrêter</button>
       </div>
       <div v-else class="selection-bar" :class="{ active: picked.length }">
         <strong>{{ m3u.length }} M3U · {{ portals.length }} Stalker</strong>
-        <span v-if="count('done') || count('failed')" class="muted small">{{ count('done') }} ajoutée(s) · {{ count('failed') }} en échec</span>
+        <span v-if="count('done') || count('failed')" class="muted small">{{ count('done') }} ajoutée(s) · {{ count('failed') }} en échec<template v-if="count('skipped')"> · {{ count('skipped') }} ignorée(s)</template></span>
         <label class="check" title="Un flux est gardé si son nom, débarrassé de la qualité et de la langue, est celui d’une chaîne de l’onglet Chaînes.">
           <input v-model="opts.only_known" type="checkbox" /> chaînes existantes seulement
         </label>
@@ -187,6 +188,11 @@ onBeforeUnmount(() => clearTimeout(timer))
         <span class="spacer"></span>
         <button class="btn primary" :disabled="busy || !picked.length" @click="addPicked">Ajouter la sélection ({{ picked.length }})</button>
       </div>
+
+      <p v-if="session.banned?.length" class="small warn-text scrape-banned">
+        <strong>{{ session.banned.length }} serveur(s) banni(s) pour cet import</strong> (aucune réponse ou erreur ; un simple refus d’identifiant ou d’adresse MAC ne bannit pas) : le reste de ce qu’ils hébergent {{ running ? 'est' : 'a été' }} ignoré.
+        <span v-for="b in session.banned" :key="b" class="badge bad">{{ b }}</span>
+      </p>
 
       <template v-for="block in [{ title: 'Playlists M3U', list: m3u }, { title: 'Portails Stalker', list: portals }]" :key="block.title">
         <template v-if="block.list.length">
@@ -212,6 +218,7 @@ onBeforeUnmount(() => clearTimeout(timer))
                   <span v-else-if="r.state === 'busy'" class="warn-text">ajout en cours…</span>
                   <span v-else-if="r.state === 'queued'" class="muted small">en attente</span>
                   <span v-else-if="r.state === 'cancelled'" class="muted small">arrêté</span>
+                  <span v-else-if="r.state === 'skipped'" class="muted small" :title="r.message">ignoré : serveur banni</span>
                   <template v-else-if="r.state === 'done'">
                     <span class="badge ok">{{ r.streams.toLocaleString('fr-FR') }} flux</span>
                     <button class="btn" style="margin-left: 8px" @click="browse(r)">Parcourir</button>

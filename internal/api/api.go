@@ -534,7 +534,7 @@ func (s *Server) loadEntries(ctx context.Context, rawURL, content string) ([]m3u
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("téléchargement impossible: HTTP %s", resp.Status)
+		return nil, nil, fmt.Errorf("téléchargement impossible: %w", &stalker.StatusError{Code: resp.StatusCode, Status: resp.Status})
 	}
 	return m3u.ParseWithGuides(io.LimitReader(resp.Body, maxPlaylistBytes))
 }

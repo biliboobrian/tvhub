@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +53,13 @@ type Options struct {
 	ReconnectTimeout  time.Duration // how long a stream that was playing keeps trying to come back
 	BufferTime        time.Duration // media held back before being sent (failover margin)
 	SwitchAfter       time.Duration // silence after which a source that is running dry is replaced
+
+	// OnSource, when set, is told how the sources behave: ok when one has
+	// played for a while, not ok when one gave nothing while another source
+	// of the same channel then did. A source that fails with all the others
+	// is not reported: the fault is then more likely ours (network, limit
+	// of connections) than its own.
+	OnSource func(src Source, ok bool)
 }
 
 type Manager struct {
@@ -488,6 +496,12 @@ func (h *Hub) run() {
 	defer h.shutdown()
 	empty := 0             // consecutive attempts that produced nothing
 	var lastData time.Time // when a source last delivered something; zero = never
+	var silent []int       // sources that gave nothing since one last delivered
+	report := func(i int, ok bool) {
+		if h.m.opts.OnSource != nil {
+			go h.m.opts.OnSource(h.sources[i], ok)
+		}
+	}
 	for idx := 0; h.ctx.Err() == nil; {
 		h.mu.Lock()
 		h.srcIndex = idx
@@ -500,7 +514,17 @@ func (h *Hub) run() {
 		h.mu.Unlock()
 
 		began := time.Now()
-		n, stalled, err := h.pump(h.sources[idx])
+		current := idx
+		n, stalled, err := h.pump(h.sources[idx], func() {
+			// Data comes in, so the channel is reachable: the sources that
+			// stayed silent just before failed by themselves.
+			for _, i := range silent {
+				if i != current {
+					report(i, false)
+				}
+			}
+			silent = silent[:0]
+		}, func() { report(current, true) })
 		if h.ctx.Err() != nil {
 			return
 		}
@@ -515,6 +539,9 @@ func (h *Hub) run() {
 		log.Printf("stream %q: source %d/%d (%s) stopped after %d bytes, %s in the buffer: %v",
 			h.name, played+1, len(h.sources), h.sources[played].Label, n, margin.Round(100*time.Millisecond), err)
 
+		if n == 0 && !slices.Contains(silent, played) {
+			silent = append(silent, played)
+		}
 		if n > 0 {
 			empty, lastData = 0, time.Now()
 			continue // it was working: carry on at once, viewers are on the buffer
@@ -541,7 +568,12 @@ func (h *Hub) run() {
 
 // pump relays one source until it fails and returns how much it delivered,
 // and whether it was abandoned because it stopped sending.
-func (h *Hub) pump(src Source) (int64, bool, error) {
+//
+// onData is called once, when the source delivers its first bytes, and
+// onPlayed once it has been delivering for minSession.
+func (h *Hub) pump(src Source, onData, onPlayed func()) (int64, bool, error) {
+	started := time.Now()
+	played := false
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 
@@ -625,6 +657,13 @@ func (h *Hub) pump(src Source) (int64, bool, error) {
 				}
 			}
 			lastRead.Store(now)
+			if total.Load() == 0 {
+				onData()
+			}
+			if !played && time.Since(started) >= minSession {
+				played = true
+				onPlayed()
+			}
 			total.Add(int64(n))
 			avail := carry + n
 			whole := avail - avail%tsPacket

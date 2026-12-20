@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
 	"tvhub/internal/scrape"
+	"tvhub/internal/stalker"
 	"tvhub/internal/store"
 )
 
@@ -21,7 +23,7 @@ type scrapedRow struct {
 	MAC   string `json:"mac"`
 	Known bool   `json:"known"` // already one of our playlists
 	// State of the import: "" (not asked), "queued", "busy", "done",
-	// "failed" or "cancelled".
+	// "failed", "skipped" (its server was banned) or "cancelled".
 	State      string `json:"state"`
 	Message    string `json:"message"`     // why it failed
 	PlaylistID int64  `json:"playlist_id"` // once done
@@ -40,6 +42,9 @@ type scrapeSession struct {
 	Running bool         `json:"running"`
 	Done    int          `json:"done"`
 	Total   int          `json:"total"`
+	// Banned lists the servers (host:port) that did not answer during the
+	// import: the rest of what they host is skipped until the import ends.
+	Banned []string `json:"banned"`
 
 	cancel context.CancelFunc
 }
@@ -50,6 +55,7 @@ func (s *Server) scrapeState() scrapeSession {
 	defer s.scrapeMu.Unlock()
 	out := s.scraped
 	out.Rows = append([]scrapedRow{}, s.scraped.Rows...)
+	out.Banned = append([]string{}, s.scraped.Banned...)
 	return out
 }
 
@@ -176,6 +182,7 @@ func (s *Server) handleScrapeImport(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.scraped.Running, s.scraped.Done, s.scraped.Total, s.scraped.cancel = true, 0, len(todo), cancel
+	s.scraped.Banned = nil // each import gives every server its chance again
 	s.scrapeMu.Unlock()
 
 	go func() {
@@ -188,10 +195,17 @@ func (s *Server) handleScrapeImport(w http.ResponseWriter, r *http.Request) {
 				s.scrapeMu.Unlock()
 				continue
 			}
+			server := serverOf(row.URL)
+			if slices.Contains(s.scraped.Banned, server) {
+				s.scraped.Rows[i].State, s.scraped.Rows[i].Message = "skipped", "serveur banni pour cet import : il n'a pas répondu"
+				s.scraped.Done++
+				s.scrapeMu.Unlock()
+				continue
+			}
 			s.scraped.Rows[i].State = "busy"
 			s.scrapeMu.Unlock()
 
-			p, _, err := s.createPlaylist(ctx, playlistInput{
+			p, status, err := s.createPlaylist(ctx, playlistInput{
 				Kind: row.Kind, Name: s.scrapedName(row), URL: row.URL, MAC: row.MAC,
 				OnlyKnown: in.OnlyKnown, RefreshHours: in.RefreshHours, Test: in.Test,
 			})
@@ -205,6 +219,12 @@ func (s *Server) handleScrapeImport(w http.ResponseWriter, r *http.Request) {
 				row.State = "cancelled"
 			default:
 				row.State, row.Message = "failed", err.Error()
+				// The server itself failed (no answer, HTTP error, not what
+				// was expected): what else it hosts is not tried. A server
+				// that only refuses this account or this MAC address stays.
+				if status == http.StatusBadGateway && !accountRefused(err) && !slices.Contains(s.scraped.Banned, server) {
+					s.scraped.Banned = append(s.scraped.Banned, server)
+				}
 			}
 			s.scraped.Rows[i] = row
 			s.scraped.Done++
@@ -215,6 +235,23 @@ func (s *Server) handleScrapeImport(w http.ResponseWriter, r *http.Request) {
 		s.scrapeMu.Unlock()
 	}()
 	writeJSON(w, http.StatusAccepted, s.scrapeState())
+}
+
+// accountRefused tells whether the server answered, but turned down the
+// login and password of the playlist or the MAC address of the portal
+// (401, 403, or a portal with no channel for this MAC): its other
+// accounts may still work.
+func accountRefused(err error) bool {
+	var status *stalker.StatusError
+	return errors.Is(err, stalker.ErrNoChannels) || (errors.As(err, &status) && status.Refused())
+}
+
+// serverOf is the server (host:port) an address is on.
+func serverOf(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		return strings.ToLower(u.Host)
+	}
+	return strings.ToLower(rawURL)
 }
 
 // scrapedName names a playlist after its server, and a portal after its

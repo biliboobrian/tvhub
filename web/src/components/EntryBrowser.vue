@@ -602,7 +602,7 @@ onBeforeUnmount(() => clearInterval(poll))
     <p v-else-if="everywhere && !filtered" class="empty">Saisissez un nom de chaîne, ou choisissez un filtre, pour chercher dans toutes vos playlists M3U et tous vos boîtiers Stalker.</p>
     <p v-else-if="!items.length" class="empty">Aucun flux ne correspond.</p>
 
-    <div v-if="history" class="backdrop" @click.self="history = null">
+    <div v-if="history" class="backdrop">
       <div class="modal wide" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h2>Tests de « {{ history.entry.name }} »</h2>
