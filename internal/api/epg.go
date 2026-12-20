@@ -39,6 +39,10 @@ func (s *Server) Background(ctx context.Context) {
 			return
 		case <-tick.C:
 			s.RefreshDue(ctx)
+			go s.retestSources(ctx)
+			if err := s.store.PrunePlaySessions(); err != nil {
+				log.Printf("history: %v", err)
+			}
 			if s.loadLogos(ctx) { // weekly
 				s.syncLogos()
 			}

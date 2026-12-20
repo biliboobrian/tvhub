@@ -34,6 +34,8 @@ type Config struct {
 	EPGImages  string        // "off" disables the search of missing programme images
 	EPGRefresh time.Duration // how often programme guides are downloaded again
 	EPGDays    time.Duration // how far ahead programmes are kept
+
+	SourceRetest time.Duration // how often the sources of the channels are tested again; 0 = never
 }
 
 func Load() Config {
@@ -51,13 +53,14 @@ func Load() Config {
 		ClientBufferBytes: int(envFloat("CLIENT_BUFFER_MB", 16) * 1024 * 1024),
 		IdleTimeout:       time.Duration(envFloat("IDLE_TIMEOUT_SECONDS", 10) * float64(time.Second)),
 		StallTimeout:      time.Duration(envFloat("STALL_TIMEOUT_SECONDS", 20) * float64(time.Second)),
-		BufferTime:        time.Duration(envFloat("BUFFER_SECONDS", 3) * float64(time.Second)),
+		BufferTime:        time.Duration(envFloat("BUFFER_SECONDS", 5) * float64(time.Second)),
 		SwitchAfter:       time.Duration(envFloat("SWITCH_AFTER_SECONDS", 1) * float64(time.Second)),
 		ReconnectTimeout:  time.Duration(envFloat("RECONNECT_SECONDS", 120) * float64(time.Second)),
 		LogoCatalog:       strings.ToLower(env("LOGO_CATALOG", "on")),
 		EPGImages:         strings.ToLower(env("EPG_IMAGES", "on")),
 		EPGRefresh:        time.Duration(max(envFloat("EPG_REFRESH_HOURS", 12), 1) * float64(time.Hour)),
 		EPGDays:           time.Duration(max(envFloat("EPG_DAYS", 7), 1) * 24 * float64(time.Hour)),
+		SourceRetest:      time.Duration(envFloat("SOURCE_RETEST_HOURS", 24) * float64(time.Hour)),
 	}
 }
 

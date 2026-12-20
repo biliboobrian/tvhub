@@ -39,6 +39,7 @@ type Server struct {
 	cfg   config.Config
 	store *store.Store
 	mgr   *stream.Manager
+	conns *stream.Limiter   // connections open on each playlist
 	links *stalker.Resolver // sessions on the Stalker portals
 	http  *http.Client
 
@@ -51,6 +52,8 @@ type Server struct {
 	imgMu       sync.Mutex // one search of programme images at a time
 	imageSearch string     // catalogue asked for the images the guides lack
 
+	retest retestState // periodic test of the sources of the channels
+
 	scrapeMu sync.Mutex
 	scraped  scrapeSession // last page read by the Scraper tab, and its import
 
@@ -58,9 +61,14 @@ type Server struct {
 	tests  map[int64]*testJob // playlist id -> last test run
 }
 
-func New(cfg config.Config, st *store.Store, mgr *stream.Manager, links *stalker.Resolver) *Server {
+// New makes the server. conns is the limiter the opener of mgr goes through
+// (see stream.Limited); nil when connections are not counted.
+func New(cfg config.Config, st *store.Store, mgr *stream.Manager, links *stalker.Resolver, conns *stream.Limiter) *Server {
+	if conns == nil {
+		conns = stream.NewLimiter()
+	}
 	return &Server{
-		cfg: cfg, store: st, mgr: mgr, links: links,
+		cfg: cfg, store: st, mgr: mgr, links: links, conns: conns,
 		http:        &http.Client{Timeout: 2 * time.Minute},
 		epgHTTP:     &http.Client{},
 		epgKick:     make(chan struct{}, 1),
@@ -84,6 +92,7 @@ func (s *Server) Handler() http.Handler {
 	admin("PUT /api/settings", s.handleSettings)
 	admin("GET /api/status", s.handleStatus)
 	admin("GET /api/activity", s.handleActivity)
+	admin("GET /api/stats", s.handleStats)
 	admin("DELETE /api/status/{key}", s.handleStopHub)
 
 	admin("GET /api/playlists", s.handleListPlaylists)
@@ -307,6 +316,8 @@ type playlistInput struct {
 	OnlyKnown bool `json:"only_known"`
 	// KeepVOD stores the films and episodes too, not only the live channels.
 	KeepVOD bool `json:"keep_vod"`
+	// MaxConns: connections the provider accepts at once, 0 = no limit.
+	MaxConns int `json:"max_conns"`
 
 	// Test, when set, starts a test of every stream right after the import.
 	Test *testRequest `json:"test"`
@@ -322,6 +333,7 @@ func (in *playlistInput) validate() error {
 			return errors.New("l'URL doit commencer par http:// ou https://")
 		}
 	}
+	in.MaxConns = min(max(in.MaxConns, 0), 100)
 	if in.RefreshHours < 0 || in.URL == "" {
 		in.RefreshHours = 0
 	}
@@ -344,7 +356,7 @@ func (in *playlistInput) validate() error {
 }
 
 func (in playlistInput) playlist(id int64) store.Playlist {
-	return store.Playlist{ID: id, Kind: in.Kind, Name: in.Name, URL: in.URL, MAC: in.MAC, OnlyKnown: in.OnlyKnown, KeepVOD: in.KeepVOD, RefreshHours: in.RefreshHours}
+	return store.Playlist{ID: id, Kind: in.Kind, Name: in.Name, URL: in.URL, MAC: in.MAC, OnlyKnown: in.OnlyKnown, KeepVOD: in.KeepVOD, MaxConns: in.MaxConns, RefreshHours: in.RefreshHours}
 }
 
 // stalkerEntries turns the channels of a portal into playlist entries. Their
@@ -1051,8 +1063,14 @@ func outputNames(chans []store.Channel) map[int64]string {
 	return names
 }
 
-func activeSources(c store.Channel) []stream.Source {
+func (s *Server) activeSources(c store.Channel) []stream.Source {
 	var out []stream.Source
+	limits := map[int64]int{}
+	if ps, err := s.store.ListPlaylists(); err == nil {
+		for _, p := range ps {
+			limits[p.ID] = p.MaxConns
+		}
+	}
 	for _, src := range c.Sources {
 		// A source of another quality, codec or frame rate than the channel is never played.
 		if src.Enabled && !src.Mismatch {
@@ -1060,7 +1078,8 @@ func activeSources(c store.Channel) []stream.Source {
 			if label == "" {
 				label = fmt.Sprintf("source %d", len(out)+1)
 			}
-			out = append(out, stream.Source{ID: src.ID, Label: label, URL: src.URL, UserAgent: src.UserAgent})
+			out = append(out, stream.Source{ID: src.ID, Label: label, URL: src.URL, UserAgent: src.UserAgent,
+				PlaylistID: src.PlaylistID, MaxConns: limits[src.PlaylistID]})
 		}
 	}
 	return out
@@ -1076,7 +1095,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "chaîne introuvable", http.StatusNotFound)
 		return
 	}
-	s.serve(w, r, hubKey(c.ID), c.Name, activeSources(c))
+	s.serve(w, r, hubKey(c.ID), c.Name, s.activeSources(c))
 }
 
 // handlePreview plays a playlist entry directly, before it belongs to a channel.
@@ -1086,8 +1105,11 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.serve(w, r, "entry:"+strconv.FormatInt(e.ID, 10), "Aperçu: "+e.Name,
-		[]stream.Source{{Label: "aperçu", URL: e.URL, UserAgent: e.UserAgent}})
+	src := stream.Source{Label: "aperçu", URL: e.URL, UserAgent: e.UserAgent, PlaylistID: e.PlaylistID}
+	if p, err := s.store.GetPlaylist(e.PlaylistID); err == nil {
+		src.MaxConns = p.MaxConns
+	}
+	s.serve(w, r, "entry:"+strconv.FormatInt(e.ID, 10), "Aperçu: "+e.Name, []stream.Source{src})
 }
 
 // serve attaches the HTTP client to the hub of the stream and copies data to

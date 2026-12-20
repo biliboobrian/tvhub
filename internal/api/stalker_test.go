@@ -63,7 +63,7 @@ func TestStalkerPlaylist(t *testing.T) {
 	mgr := stream.NewManager(func(context.Context, stream.Source) (io.ReadCloser, error) {
 		return nil, errors.New("not played in this test")
 	}, stream.Options{})
-	api := httptest.NewServer(New(config.Config{}, st, mgr, links).Handler())
+	api := httptest.NewServer(New(config.Config{}, st, mgr, links, nil).Handler())
 	defer api.Close()
 
 	call := func(method, path, body string, out any) int {

@@ -325,3 +325,28 @@ button.badge:hover { filter: brightness(1.25); }
 .clamp2, .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .clamp2 { -webkit-line-clamp: 2; line-clamp: 2; }
 .clamp3 { -webkit-line-clamp: 3; line-clamp: 3; }
+
+/* Statistics */
+.stats-tiles .card { flex: 1 1 220px; display: flex; flex-direction: column; gap: 4px; }
+.stats-tiles .badge { margin-top: 4px; }
+.stats-panels { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; margin-top: 16px; }
+.stats-panel h3 { margin: 0 0 12px; }
+.stats-bars { display: grid; grid-template-columns: minmax(90px, 170px) 1fr auto auto; gap: 8px 10px; align-items: center; }
+.stats-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stats-track { display: block; height: 10px; }
+.stats-fill { display: block; height: 100%; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--accent); }
+.stats-value, .stats-share { text-align: right; font-variant-numeric: tabular-nums; }
+.stats-share { min-width: 42px; font-size: 12px; }
+.stats-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+.stats-fill.good, .stats-dot.good { background: var(--ok); }
+.stats-fill.fair, .stats-dot.fair { background: var(--warn); }
+.stats-fill.poor, .stats-dot.poor { background: #ff9d5c; }
+.stats-fill.dead, .stats-dot.dead { background: var(--bad); }
+.stats-fill.none { background: var(--muted); }
+.stats-columns { display: flex; align-items: stretch; gap: 2px; height: 180px; }
+.stats-col { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.stats-col-value { font-size: 10px; height: 14px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stats-col-bar { flex: 1; width: 100%; max-width: 24px; display: flex; align-items: flex-end; border-bottom: 1px solid var(--line); }
+.stats-col-bar span { display: block; width: 100%; min-height: 0; border-radius: 4px 4px 0 0; background: var(--accent); }
+.stats-col-label { font-size: 10px; white-space: nowrap; }
+.stats-col:hover .stats-col-bar span { filter: brightness(1.25); }

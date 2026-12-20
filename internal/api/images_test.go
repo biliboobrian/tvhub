@@ -29,7 +29,7 @@ func newTestServer(t *testing.T) (*Server, *store.Store) {
 		return nil, errors.New("not played in this test")
 	}, stream.Options{})
 	links := stalker.NewResolver(func(int64) (string, string, error) { return "", "", errors.New("none") })
-	return New(config.Config{}, st, mgr, links), st
+	return New(config.Config{}, st, mgr, links, nil), st
 }
 
 func TestProgrammeImages(t *testing.T) {

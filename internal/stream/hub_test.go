@@ -387,3 +387,77 @@ func TestReportsSources(t *testing.T) {
 		}
 	}
 }
+
+// A source whose provider has no connection left is skipped without being
+// blamed, and every real connection is reported once it is over.
+func TestLimitAndSessions(t *testing.T) {
+	lim := NewLimiter()
+	var mu sync.Mutex
+	var failed []string
+	var sessions []Session
+	opts := testOpts()
+	opts.OnSource = func(src Source, ok bool) {
+		if !ok {
+			mu.Lock()
+			failed = append(failed, src.Label)
+			mu.Unlock()
+		}
+	}
+	opts.OnSession = func(se Session) {
+		mu.Lock()
+		sessions = append(sessions, se)
+		mu.Unlock()
+	}
+	m := NewManager(Limited(func(ctx context.Context, s Source) (io.ReadCloser, error) {
+		return live(ctx, s.Label[0]), nil
+	}, lim), opts)
+
+	one, err := m.Subscribe("ch:1", "one", []Source{{Label: "A", PlaylistID: 7, MaxConns: 1}}, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read(t, one)
+	if lim.InUse(7) != 1 {
+		t.Fatalf("connections in use: %d", lim.InUse(7))
+	}
+	// The second channel has a source on the same account, then another one.
+	two, err := m.Subscribe("ch:2", "two", []Source{{Label: "B", PlaylistID: 7, MaxConns: 1}, {Label: "C", PlaylistID: 8}}, "c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read(t, two)
+	st := m.Status()
+	for _, h := range st {
+		if h.Key == "ch:2" && h.Source != "C" {
+			t.Errorf("second channel plays %q, want C", h.Source)
+		}
+	}
+	one.Close()
+	two.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		n := len(sessions)
+		mu.Unlock()
+		if n >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(failed) != 0 {
+		t.Errorf("sources blamed: %v", failed)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("sessions: %+v", sessions)
+	}
+	for _, se := range sessions {
+		if se.Outcome != Stopped || se.Bytes == 0 || se.Source.Label == "B" {
+			t.Errorf("session %+v", se)
+		}
+	}
+	if lim.InUse(7) != 0 || lim.InUse(8) != 0 {
+		t.Errorf("connections left in use: %d, %d", lim.InUse(7), lim.InUse(8))
+	}
+}

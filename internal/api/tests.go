@@ -72,6 +72,10 @@ func (req *testRequest) normalize() {
 // startTest launches the test of some entries of a playlist in the background.
 func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) {
 	req.normalize()
+	// Never more tests at once than the provider accepts connections.
+	if p, err := s.store.GetPlaylist(playlistID); err == nil && p.MaxConns > 0 {
+		req.Parallel = min(req.Parallel, p.MaxConns)
+	}
 	f := store.EntryFilter{PlaylistID: playlistID, Query: strings.TrimSpace(req.Query), Verdict: req.Verdict}
 	if req.Group != nil {
 		f.Group, f.HasGroup = *req.Group, true
@@ -294,7 +298,7 @@ func (j *testJob) snapshot() testJob {
 
 // activity describes one background task, for the status bar of the UI.
 type activity struct {
-	Kind       string   `json:"kind"` // "test", "guide" or "scrape"
+	Kind       string   `json:"kind"` // "test", "guide", "scrape" or "retest"
 	Name       string   `json:"name"` // playlist, guide or page
 	PlaylistID int64    `json:"playlist_id,omitempty"`
 	Job        *testJob `json:"job,omitempty"`
@@ -336,6 +340,9 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		out = append(out, activity{Kind: "guide", Name: *name})
 	}
 	if a, ok := s.scrapeActivity(); ok {
+		out = append(out, a)
+	}
+	if a, ok := s.retestActivity(); ok {
 		out = append(out, a)
 	}
 	writeJSON(w, http.StatusOK, out)

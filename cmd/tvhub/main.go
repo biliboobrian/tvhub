@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,7 +44,10 @@ func main() {
 		p, err := st.GetPlaylist(id)
 		return p.URL, p.MAC, err
 	})
-	open := stream.WithResolver(stream.FFmpegOpener(cfg.FFmpegPath, cfg.UserAgent), links.Resolve)
+	// Providers accept a set number of connections per account: a source
+	// whose playlist has none left is skipped rather than opened.
+	conns := stream.NewLimiter()
+	open := stream.Limited(stream.WithResolver(stream.FFmpegOpener(cfg.FFmpegPath, cfg.UserAgent), links.Resolve), conns)
 	mgr := stream.NewManager(open, stream.Options{
 		BurstBytes:        cfg.BurstBytes,
 		ClientBufferBytes: cfg.ClientBufferBytes,
@@ -75,8 +80,23 @@ func main() {
 				log.Printf("source %d (%s) did not answer (%d/%d): moved to the end of channel %d", src.ID, src.Label, was.Fails, store.MaxSourceFails, was.ChannelID)
 			}
 		},
+		// The history of what was played, and how each source behaved.
+		OnSession: func(se stream.Session) {
+			id, ok := strings.CutPrefix(se.Key, "ch:")
+			if !ok { // a preview
+				return
+			}
+			channel, _ := strconv.ParseInt(id, 10, 64)
+			if err := st.AddPlaySession(store.PlaySession{
+				ChannelID: channel, Channel: se.Name, SourceID: se.Source.ID, Source: se.Source.Label,
+				PlaylistID: se.Source.PlaylistID, StartedAt: se.Started.Unix(), Seconds: int(se.Duration.Round(time.Second) / time.Second),
+				Bytes: se.Bytes, Outcome: se.Outcome, Error: se.Err,
+			}); err != nil {
+				log.Printf("history: %v", err)
+			}
+		},
 	})
-	srv := api.New(cfg, st, mgr, links)
+	srv := api.New(cfg, st, mgr, links, conns)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

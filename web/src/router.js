@@ -6,6 +6,7 @@ import EpgView from './components/EpgView.vue'
 import ImportView from './components/ImportView.vue'
 import EntryBrowser from './components/EntryBrowser.vue'
 import ScrapeView from './components/ScrapeView.vue'
+import StatsView from './components/StatsView.vue'
 
 // Every screen has its address, so it can be bookmarked, reloaded and left
 // with the back button. `meta.tab` names the tab a route belongs to: the
@@ -30,6 +31,7 @@ export const tabs = [
   { id: 'import', label: 'Import général' },
   { id: 'epg', label: 'Guide TV' },
   { id: 'status', label: 'Flux actifs' },
+  { id: 'stats', label: 'Statistiques' },
 ]
 
 export const router = createRouter({
@@ -46,6 +48,7 @@ export const router = createRouter({
     { path: '/import', name: 'import', component: ImportView, meta: { tab: 'import' } },
     { path: '/guide', name: 'epg', component: EpgView, meta: { tab: 'epg' } },
     { path: '/flux', name: 'status', component: StatusView, meta: { tab: 'status' } },
+    { path: '/statistiques', name: 'stats', component: StatsView, meta: { tab: 'stats' } },
     { path: '/:rest(.*)*', redirect: { name: 'channels' } },
   ],
 })

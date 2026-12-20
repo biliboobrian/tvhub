@@ -38,6 +38,30 @@ type Source struct {
 	Label     string
 	URL       string
 	UserAgent string
+	// PlaylistID is the playlist the source comes from (0: none), and
+	// MaxConns the connections its provider accepts at once (0: no limit).
+	// See Limited.
+	PlaylistID int64
+	MaxConns   int
+}
+
+// Outcomes of a Session.
+const (
+	Stopped = "stopped" // the hub closed: no viewer left, or cut by hand
+	Ended   = "ended"   // the source closed the connection after playing
+	Stalled = "stalled" // the source stopped sending and was abandoned
+	Failed  = "failed"  // the source gave nothing
+)
+
+// Session is one connection to a source, from its opening to its end.
+type Session struct {
+	Key, Name string // of the hub
+	Source    Source
+	Started   time.Time
+	Duration  time.Duration
+	Bytes     int64
+	Outcome   string
+	Err       string
 }
 
 // Opener starts reading a source and returns it as an MPEG-TS byte stream.
@@ -60,6 +84,10 @@ type Options struct {
 	// is not reported: the fault is then more likely ours (network, limit
 	// of connections) than its own.
 	OnSource func(src Source, ok bool)
+
+	// OnSession, when set, is told about each connection to a source once
+	// it is over. Sources refused for ErrBusy are not connections.
+	OnSession func(Session)
 }
 
 type Manager struct {
@@ -81,7 +109,7 @@ func NewManager(open Opener, opts Options) *Manager {
 		opts.ReconnectTimeout = 2 * time.Minute
 	}
 	if opts.BufferTime <= 0 {
-		opts.BufferTime = 3 * time.Second
+		opts.BufferTime = 5 * time.Second
 	}
 	if opts.SwitchAfter <= 0 {
 		opts.SwitchAfter = time.Second
@@ -525,6 +553,24 @@ func (h *Hub) run() {
 			}
 			silent = silent[:0]
 		}, func() { report(current, true) })
+		busy := errors.Is(err, ErrBusy)
+		if h.m.opts.OnSession != nil && !busy {
+			se := Session{Key: h.key, Name: h.name, Source: h.sources[idx], Started: began, Duration: time.Since(began), Bytes: n}
+			switch {
+			case h.ctx.Err() != nil:
+				se.Outcome = Stopped
+			case stalled:
+				se.Outcome = Stalled
+			case n == 0:
+				se.Outcome = Failed
+			default:
+				se.Outcome = Ended
+			}
+			if err != nil && se.Outcome != Stopped {
+				se.Err = err.Error()
+			}
+			go h.m.opts.OnSession(se)
+		}
 		if h.ctx.Err() != nil {
 			return
 		}
@@ -539,7 +585,8 @@ func (h *Hub) run() {
 		log.Printf("stream %q: source %d/%d (%s) stopped after %d bytes, %s in the buffer: %v",
 			h.name, played+1, len(h.sources), h.sources[played].Label, n, margin.Round(100*time.Millisecond), err)
 
-		if n == 0 && !slices.Contains(silent, played) {
+		// A source refused for the limit of its provider did not fail.
+		if n == 0 && !busy && !slices.Contains(silent, played) {
 			silent = append(silent, played)
 		}
 		if n > 0 {

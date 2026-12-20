@@ -124,10 +124,11 @@ Par variables d'environnement (voir `docker-compose.yml`) :
 | `CLIENT_BUFFER_MB` | `16` | Retard maximal toléré pour un spectateur lent avant qu'il soit déconnecté. |
 | `IDLE_TIMEOUT_SECONDS` | `10` | Durée pendant laquelle la source reste connectée après le départ du dernier spectateur (zapping). |
 | `STALL_TIMEOUT_SECONDS` | `20` | Silence maximal d'une source qui n'a encore rien envoyé avant de passer à la suivante. |
-| `BUFFER_SECONDS` | `3` | Retard gardé entre la source et les spectateurs : c'est la marge qui permet de changer de source sans coupure. |
+| `BUFFER_SECONDS` | `5` | Retard gardé entre la source et les spectateurs : c'est la marge qui permet de changer de source sans coupure. |
 | `SWITCH_AFTER_SECONDS` | `1` | Silence à partir duquel une source en cours de lecture est considérée comme bloquée et remplacée. |
 | `RECONNECT_SECONDS` | `120` | Durée pendant laquelle une chaîne qui était en lecture continue d'essayer de se reconnecter quand plus aucune source ne répond (même s'il n'y en a qu'une). Les spectateurs restent connectés et l'image reprend dès qu'une source revient. |
 | `EPG_REFRESH_HOURS` | `12` | Intervalle de retéléchargement des guides TV. |
+| `SOURCE_RETEST_HOURS` | `24` | Âge à partir duquel le test d'une source de chaîne est refait automatiquement. `0` pour ne jamais retester. |
 | `EPG_DAYS` | `7` | Nombre de jours de programmes conservés. |
 | `DATA_DIR` | `/data` | Emplacement de la base SQLite. |
 
@@ -146,9 +147,12 @@ Par variables d'environnement (voir `docker-compose.yml`) :
 
 - Au premier spectateur d'une chaîne, tvhub lance `ffmpeg` sur la première source active. ffmpeg **ne ré-encode pas** : il remet le flux (HLS, MPEG-TS, RTSP…) au format MPEG-TS continu. Le coût CPU est négligeable.
 - Les données sont distribuées à tous les spectateurs de la chaîne. Un nouvel arrivant reçoit d'abord les dernières secondes gardées en mémoire. Un spectateur trop lent est déconnecté sans gêner les autres.
-- Le flux part vers les spectateurs avec `BUFFER_SECONDS` (3 s) de retard, au rythme des horodatages du flux. Cette réserve sert de marge : si la source échoue, se termine ou se bloque (`SWITCH_AFTER_SECONDS` sans donnée), tvhub lance aussitôt la source suivante pendant que les spectateurs continuent de recevoir la réserve.
+- Le flux part vers les spectateurs avec `BUFFER_SECONDS` (5 s) de retard, au rythme des horodatages du flux. Cette réserve sert de marge : si la source échoue, se termine ou se bloque (`SWITCH_AFTER_SECONDS` sans donnée), tvhub lance aussitôt la source suivante pendant que les spectateurs continuent de recevoir la réserve.
 - **Raccord sans coupure** : tvhub analyse les images (unités d'accès) du nouveau flux et les compare aux dernières images déjà envoyées. S'il les retrouve (même diffusion, cas habituel entre deux sources d'une même chaîne ou à la reconnexion), il reprend exactement à l'image suivante. Sinon il reprend sur une image clé. Dans les deux cas les horodatages (PTS/DTS/PCR), les compteurs de continuité et les tables PAT/PMT sont réécrits pour que le lecteur voie un seul flux continu. L'onglet *Flux actifs* montre le tampon disponible et le nombre de bascules.
 - Si aucune source ne répond après deux tours, les spectateurs sont déconnectés.
+- **Limite de connexions** : chaque playlist ou portail peut indiquer combien de connexions simultanées son fournisseur accepte. tvhub n'en ouvre jamais plus : une chaîne dont la source est ainsi occupée passe directement à sa source suivante, sans que la source soit comptée en échec. Les tests d'une playlist respectent la même limite.
+- **Test périodique des sources** : les sources des chaînes publiées dont le test a plus de `SOURCE_RETEST_HOURS` sont retestées une par une (10 s chacune), puis celles qui ne jouent plus passent derrière les autres. Une source n'est pas testée pendant que sa chaîne est regardée, ni pendant qu'un autre flux de sa playlist est en lecture.
+- **Historique de lecture** : chaque connexion à une source (durée, volume, façon dont elle s'est terminée) est gardée 90 jours. L'onglet *Statistiques* en tire le temps de lecture par jour, les chaînes les plus regardées et la tenue de chaque source.
 - Quand le dernier spectateur part, la connexion à la source est coupée après `IDLE_TIMEOUT_SECONDS`.
 - Au rafraîchissement d'une playlist (manuel ou automatique), les sources créées depuis celle-ci suivent le changement d'URL de leur flux (identifié par nom + groupe + tvg-id).
 
@@ -204,3 +208,4 @@ go test ./...
 | POST | `/api/epg/sources/{id}/refresh` | Re-télécharger un guide |
 | GET | `/api/epg/now` | Programme en cours et suivant, par chaîne |
 | GET | `/api/status` | Flux actifs |
+| GET | `/api/stats` | Statistiques de la base et de la lecture en cours |

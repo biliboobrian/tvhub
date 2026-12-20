@@ -40,7 +40,10 @@ type Playlist struct {
 	OnlyKnown bool `json:"only_known"`
 	// KeepVOD: films and episodes are stored too. By default only the live
 	// channels are: providers list several times more films than channels.
-	KeepVOD      bool   `json:"keep_vod"`
+	KeepVOD bool `json:"keep_vod"`
+	// MaxConns is the number of connections the provider accepts at once
+	// on this account; 0 when it is not known, or not limited.
+	MaxConns     int    `json:"max_conns"`
 	RefreshHours int    `json:"refresh_hours"`
 	LastRefresh  int64  `json:"last_refresh"`
 	LastAttempt  int64  `json:"-"`
@@ -200,7 +203,7 @@ func Open(path string) (*Store, error) {
 	// A single connection keeps SQLite locking trivial. Consequence: never run
 	// a query while a *sql.Rows from another one is still open.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema); err != nil {
+	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema + historySchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -241,11 +244,11 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // ---------------------------------------------------------------- playlists
 
-const playlistCols = `id, kind, name, url, mac, only_known, keep_vod, refresh_hours, last_refresh, last_attempt, last_error, entry_count`
+const playlistCols = `id, kind, name, url, mac, only_known, keep_vod, max_conns, refresh_hours, last_refresh, last_attempt, last_error, entry_count`
 
 func scanPlaylist(sc interface{ Scan(...any) error }) (Playlist, error) {
 	var p Playlist
-	err := sc.Scan(&p.ID, &p.Kind, &p.Name, &p.URL, &p.MAC, &p.OnlyKnown, &p.KeepVOD, &p.RefreshHours, &p.LastRefresh, &p.LastAttempt, &p.LastError, &p.EntryCount)
+	err := sc.Scan(&p.ID, &p.Kind, &p.Name, &p.URL, &p.MAC, &p.OnlyKnown, &p.KeepVOD, &p.MaxConns, &p.RefreshHours, &p.LastRefresh, &p.LastAttempt, &p.LastError, &p.EntryCount)
 	return p, err
 }
 
@@ -279,8 +282,8 @@ func (s *Store) CreatePlaylist(p Playlist) (Playlist, error) {
 	if p.Kind == "" {
 		p.Kind = KindM3U
 	}
-	res, err := s.db.Exec(`INSERT INTO playlists (kind, name, url, mac, only_known, keep_vod, refresh_hours) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		p.Kind, p.Name, p.URL, p.MAC, p.OnlyKnown, p.KeepVOD, p.RefreshHours)
+	res, err := s.db.Exec(`INSERT INTO playlists (kind, name, url, mac, only_known, keep_vod, max_conns, refresh_hours) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.Kind, p.Name, p.URL, p.MAC, p.OnlyKnown, p.KeepVOD, p.MaxConns, p.RefreshHours)
 	if err != nil {
 		return Playlist{}, err
 	}
@@ -290,8 +293,8 @@ func (s *Store) CreatePlaylist(p Playlist) (Playlist, error) {
 
 // UpdatePlaylist saves the editable fields; the kind of a playlist never changes.
 func (s *Store) UpdatePlaylist(p Playlist) error {
-	return affected(s.db.Exec(`UPDATE playlists SET name = ?, url = ?, mac = ?, only_known = ?, keep_vod = ?, refresh_hours = ? WHERE id = ?`,
-		p.Name, p.URL, p.MAC, p.OnlyKnown, p.KeepVOD, p.RefreshHours, p.ID))
+	return affected(s.db.Exec(`UPDATE playlists SET name = ?, url = ?, mac = ?, only_known = ?, keep_vod = ?, max_conns = ?, refresh_hours = ? WHERE id = ?`,
+		p.Name, p.URL, p.MAC, p.OnlyKnown, p.KeepVOD, p.MaxConns, p.RefreshHours, p.ID))
 }
 
 func (s *Store) DeletePlaylist(id int64) error {
