@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"tvhub/internal/api"
 	"tvhub/internal/config"
+	"tvhub/internal/journal"
 	"tvhub/internal/stalker"
 	"tvhub/internal/store"
 	"tvhub/internal/stream"
@@ -34,9 +36,13 @@ func main() {
 		log.Fatalf("database: %v", err)
 	}
 	defer st.Close()
+	// From here on, what the server says is kept in the database as well.
+	log.SetOutput(journal.LogWriter())
+	journal.Start(st.AddJournal)
+	defer journal.Flush()
 
 	if _, err := exec.LookPath(cfg.FFmpegPath); err != nil {
-		log.Printf("WARNING: ffmpeg not found (%q): streams will not play", cfg.FFmpegPath)
+		journal.Warnf("ffmpeg introuvable (%q) : aucun flux ne pourra être lu", cfg.FFmpegPath)
 	}
 	// Streams of Stalker portals are stored as pseudo URLs: the link to play
 	// is asked to the portal each time one is opened.
@@ -65,7 +71,7 @@ func main() {
 			}
 			if ok {
 				if err := st.SourceWorked(src.ID); err != nil {
-					log.Printf("source %d: %v", src.ID, err)
+					journal.Errorf("source %d: %v", src.ID, err)
 				}
 				return
 			}
@@ -73,11 +79,13 @@ func main() {
 			switch {
 			case errors.Is(err, store.ErrNotFound): // removed meanwhile
 			case err != nil:
-				log.Printf("source %d: %v", src.ID, err)
+				journal.Errorf("source %d: %v", src.ID, err)
 			case removed:
-				log.Printf("source %d (%s) removed from channel %d: it did not answer %d times in a row", src.ID, src.Label, was.ChannelID, was.Fails)
+				journal.Add(journal.Event{Level: journal.Warn, Kind: journal.Stream, Channel: channelName(st, was.ChannelID),
+					Message: fmt.Sprintf("Source « %s » retirée de la chaîne : elle n’a pas répondu %d fois de suite", src.Label, was.Fails)})
 			default:
-				log.Printf("source %d (%s) did not answer (%d/%d): moved to the end of channel %d", src.ID, src.Label, was.Fails, store.MaxSourceFails, was.ChannelID)
+				journal.Add(journal.Event{Level: journal.Warn, Kind: journal.Stream, Channel: channelName(st, was.ChannelID),
+					Message: fmt.Sprintf("Source « %s » sans réponse (%d/%d) : placée en dernier dans la chaîne", src.Label, was.Fails, store.MaxSourceFails)})
 			}
 		},
 		// The history of what was played, and how each source behaved.
@@ -92,7 +100,7 @@ func main() {
 				PlaylistID: se.Source.PlaylistID, StartedAt: se.Started.Unix(), Seconds: int(se.Duration.Round(time.Second) / time.Second),
 				Bytes: se.Bytes, Outcome: se.Outcome, Error: se.Err,
 			}); err != nil {
-				log.Printf("history: %v", err)
+				journal.Errorf("history: %v", err)
 			}
 		},
 	})
@@ -107,7 +115,7 @@ func main() {
 	httpSrv := &http.Server{Addr: cfg.Addr, Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second}
 	go func() {
 		<-ctx.Done()
-		log.Print("shutting down")
+		journal.Infof("Arrêt du serveur")
 		mgr.CloseAll()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -115,10 +123,21 @@ func main() {
 	}()
 
 	if cfg.AdminPassword == "" {
-		log.Print("management UI is NOT password protected (set ADMIN_PASSWORD)")
+		journal.Warnf("L’interface de gestion n’est PAS protégée par un mot de passe (définir ADMIN_PASSWORD)")
 	}
-	log.Printf("tvhub listening on %s (data: %s)", cfg.Addr, cfg.DataDir)
+	journal.Infof("tvhub démarré sur %s (données : %s)", cfg.Addr, cfg.DataDir)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+		journal.Errorf("serveur HTTP : %v", err)
+		journal.Flush()
+		os.Exit(1)
 	}
+}
+
+// channelName is the name of a channel for the journal, or its number when
+// it cannot be read.
+func channelName(st *store.Store, id int64) string {
+	if c, err := st.GetChannel(id); err == nil {
+		return c.Name
+	}
+	return "chaîne " + strconv.FormatInt(id, 10)
 }

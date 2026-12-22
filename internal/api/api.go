@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"tvhub/internal/config"
+	"tvhub/internal/journal"
 	"tvhub/internal/m3u"
 	"tvhub/internal/probe"
 	"tvhub/internal/stalker"
@@ -94,6 +94,8 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/activity", s.handleActivity)
 	admin("GET /api/stats", s.handleStats)
 	admin("DELETE /api/status/{key}", s.handleStopHub)
+	admin("GET /api/journal", s.handleJournal)
+	admin("DELETE /api/journal", s.handleClearJournal)
 
 	admin("GET /api/playlists", s.handleListPlaylists)
 	admin("POST /api/playlists", s.handleCreatePlaylist)
@@ -149,7 +151,7 @@ func (s *Server) Handler() http.Handler {
 		writeErr(w, http.StatusNotFound, errors.New("route inconnue"))
 	}))
 	mux.Handle("/", s.auth(s.handleWeb()))
-	return mux
+	return journal.Handler(mux)
 }
 
 // handleWeb serves the management interface. Its screens have addresses of
@@ -220,7 +222,7 @@ func fail(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	log.Printf("api: %v", err)
+	journal.Errorf("api: %v", err)
 	writeErr(w, http.StatusInternalServerError, err)
 }
 
@@ -450,7 +452,7 @@ func (s *Server) createPlaylist(ctx context.Context, in playlistInput) (store.Pl
 	s.syncGuides(p, guides)
 	if in.Test != nil {
 		if _, err := s.startTest(p.ID, testRequest{Parallel: in.Test.Parallel, Seconds: in.Test.Seconds, AutoAdd: in.Test.AutoAdd}); err != nil {
-			log.Printf("test: %v", err)
+			journal.Errorf("test: %v", err)
 		}
 	}
 	p, _ = s.store.GetPlaylist(p.ID)
@@ -612,7 +614,7 @@ func (s *Server) keepKnown(p store.Playlist, entries []m3u.Entry) ([]m3u.Entry, 
 // syncGuides registers the programme guides that come with a playlist.
 func (s *Server) syncGuides(p store.Playlist, announced []string) {
 	if err := s.store.SyncPlaylistEPG(p.ID, p.Name, guideURLs(p.URL, announced)); err != nil {
-		log.Printf("guide: %v", err)
+		journal.Errorf("guide: %v", err)
 	}
 	s.guidesChanged()
 }
@@ -631,7 +633,7 @@ func (s *Server) replaceEntries(playlistID int64, entries []m3u.Entry) error {
 func (s *Server) RefreshDue(ctx context.Context) {
 	ps, err := s.store.ListPlaylists()
 	if err != nil {
-		log.Printf("refresh: %v", err)
+		journal.Errorf("refresh: %v", err)
 		return
 	}
 	now := time.Now().Unix()
@@ -640,9 +642,9 @@ func (s *Server) RefreshDue(ctx context.Context) {
 			continue
 		}
 		if err := s.refresh(ctx, p); err != nil {
-			log.Printf("refresh %q: %v", p.Name, err)
+			journal.Errorf("refresh %q: %v", p.Name, err)
 		} else {
-			log.Printf("refresh %q: ok", p.Name)
+			journal.Infof("refresh %q: ok", p.Name)
 		}
 	}
 }
@@ -1087,11 +1089,13 @@ func (s *Server) activeSources(c store.Channel) []stream.Source {
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if !s.tokenOK(r) {
+		refused(r, "", "token invalide")
 		http.Error(w, "token invalide", http.StatusForbidden)
 		return
 	}
 	c, err := s.store.GetChannel(pathID(r))
 	if err != nil || !c.Enabled {
+		refused(r, c.Name, "chaîne introuvable ou non publiée ("+r.URL.Path+")")
 		http.Error(w, "chaîne introuvable", http.StatusNotFound)
 		return
 	}
@@ -1112,6 +1116,65 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	s.serve(w, r, "entry:"+strconv.FormatInt(e.ID, 10), "Aperçu: "+e.Name, []stream.Source{src})
 }
 
+// remoteOf is the address of the player, the one a reverse proxy gives first.
+func remoteOf(r *http.Request) string {
+	remote := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+		remote = strings.TrimSpace(strings.Split(fwd, ",")[0])
+	}
+	return remote
+}
+
+// playerOf is what the player says it is.
+func playerOf(r *http.Request) string {
+	ua := strings.TrimSpace(r.UserAgent())
+	if ua == "" {
+		return "lecteur non précisé"
+	}
+	if len(ua) > 120 {
+		ua = ua[:120] + "…"
+	}
+	return ua
+}
+
+// refused records in the journal a player that was not given its stream.
+func refused(r *http.Request, channel, why string) {
+	journal.Add(journal.Event{Level: journal.Warn, Kind: journal.Access, Channel: channel,
+		Message: fmt.Sprintf("Lecteur %s refusé (%s) : %s", remoteOf(r), playerOf(r), why)})
+}
+
+// handleJournal lists the events of the journal, the most recent first.
+// With `after`, only the ones recorded since: what the screen asks while it
+// stays open.
+func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	num := func(name string) int64 { n, _ := strconv.ParseInt(q.Get(name), 10, 64); return n }
+	f := store.JournalFilter{Level: q.Get("level"), Kind: q.Get("kind"), Query: q.Get("q"),
+		Before: num("before"), After: num("after"), Limit: int(num("limit"))}
+	if f.Limit <= 0 || f.Limit > 1000 {
+		f.Limit = 200
+	}
+	journal.Flush() // what just happened is listed too
+	events, err := s.store.Journal(f)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "more": len(events) == f.Limit, "days": store.JournalDays})
+}
+
+func (s *Server) handleClearJournal(w http.ResponseWriter, r *http.Request) {
+	journal.Flush()
+	if err := s.store.ClearJournal(); err != nil {
+		fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // serve attaches the HTTP client to the hub of the stream and copies data to
 // it until one side goes away.
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, key, name string, sources []stream.Source) {
@@ -1120,38 +1183,48 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, key, name string,
 	if r.Method == http.MethodHead { // some players probe before playing
 		return
 	}
-	remote := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(remote); err == nil {
-		remote = host
-	}
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		remote = strings.TrimSpace(strings.Split(fwd, ",")[0])
-	}
+	remote := remoteOf(r)
 	client, err := s.mgr.Subscribe(key, name, sources, remote)
 	if err != nil {
+		refused(r, name, err.Error())
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	defer client.Close()
+
+	access := func(level, format string, args ...any) {
+		journal.Add(journal.Event{Level: level, Kind: journal.Access, Channel: name, Message: fmt.Sprintf(format, args...)})
+	}
+	access(journal.Info, "Lecteur %s connecté (%s)", remote, playerOf(r))
+	began, sent := time.Now(), int64(0)
+	left := func(why string) {
+		access(journal.Info, "Lecteur %s déconnecté après %s, %.1f Mo envoyés : %s", remote, time.Since(began).Round(time.Second), float64(sent)/(1<<20), why)
+	}
 
 	rc := http.NewResponseController(w)
 	started := false
 	for {
 		select {
 		case <-r.Context().Done():
+			left("il a fermé la connexion")
 			return
 		case chunk, ok := <-client.C():
 			if !ok {
 				if !started {
+					access(journal.Warn, "Lecteur %s : aucune source n’a répondu en %s", remote, time.Since(began).Round(100*time.Millisecond))
 					http.Error(w, "aucune source ne répond pour cette chaîne", http.StatusBadGateway)
+					return
 				}
+				left("le flux s’est arrêté")
 				return
 			}
 			started = true
 			rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if _, err := w.Write(chunk); err != nil {
+				left("envoi impossible (" + err.Error() + ")")
 				return
 			}
+			sent += int64(len(chunk))
 			if len(client.C()) == 0 {
 				rc.Flush()
 			}

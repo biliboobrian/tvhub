@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"slices"
 	"sort"
@@ -13,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tvhub/internal/journal"
 	"tvhub/internal/probe"
 	"tvhub/internal/store"
 )
@@ -210,7 +210,7 @@ func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) 
 		}
 		raw, _ := json.Marshal(res)
 		if err := s.store.SaveTest(it.e, res.Verdict, res.Score, raw); err != nil {
-			log.Printf("test: %v", err)
+			journal.Errorf("test: %v", err)
 		}
 		job.mu.Lock()
 		job.Done++
@@ -269,7 +269,7 @@ func (s *Server) startTest(playlistID int64, req testRequest) (*testJob, error) 
 		var added *addResult
 		if req.AutoAdd != nil && ctx.Err() == nil {
 			if res, err := s.addMatching(playlistID, *req.AutoAdd); err != nil {
-				log.Printf("test: import automatique: %v", err)
+				journal.Errorf("test: import automatique: %v", err)
 			} else {
 				added = &res
 			}

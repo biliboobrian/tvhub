@@ -1,8 +1,7 @@
 package store
 
 import (
-	"log"
-
+	"tvhub/internal/journal"
 	"tvhub/internal/m3u"
 )
 
@@ -34,7 +33,7 @@ func (s *Store) purgeVOD() error {
 		return err
 	}
 	if len(ids) > 0 {
-		log.Printf("store: removing %d films and episodes from the playlists, this may take a few minutes…", len(ids))
+		journal.Infof("store: removing %d films and episodes from the playlists, this may take a few minutes…", len(ids))
 		tx, err := s.db.Begin()
 		if err != nil {
 			return err
@@ -74,10 +73,10 @@ func (s *Store) purgeVOD() error {
 	if len(ids) > 0 {
 		// Give the freed space back to the disk.
 		if _, err := s.db.Exec(`VACUUM`); err != nil {
-			log.Printf("store: compacting the database: %v", err)
+			journal.Errorf("store: compacting the database: %v", err)
 		} else {
 			s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`) // the compaction went through the WAL
-			log.Printf("store: %d films and episodes removed, database compacted", len(ids))
+			journal.Infof("store: %d films and episodes removed, database compacted", len(ids))
 		}
 	}
 	return nil

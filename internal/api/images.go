@@ -3,13 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"tvhub/internal/epg"
+	"tvhub/internal/journal"
 )
 
 // Programme images. A guide often has no picture for a channel that another
@@ -33,17 +33,17 @@ func (s *Server) findImages(ctx context.Context) {
 
 	known, err := s.store.EPGIcons()
 	if err != nil {
-		log.Printf("images: %v", err)
+		journal.Errorf("images: %v", err)
 		return
 	}
 	checked, err := s.store.EPGImagesChecked(time.Now().Add(-imageRetry).Unix())
 	if err != nil {
-		log.Printf("images: %v", err)
+		journal.Errorf("images: %v", err)
 		return
 	}
 	missing, err := s.store.EPGWithoutIcon(time.Now().Add(-epgKeepPast).Unix())
 	if err != nil {
-		log.Printf("images: %v", err)
+		journal.Errorf("images: %v", err)
 		return
 	}
 	asked, found := 0, 0
@@ -58,14 +58,14 @@ func (s *Server) findImages(ctx context.Context) {
 		}
 		img, err := s.searchImage(ctx, m.Title, key)
 		if err != nil {
-			log.Printf("images: %v", err)
+			journal.Errorf("images: %v", err)
 			break // offline or rate limited: try again at the next refresh
 		}
 		if img != "" {
 			found++
 		}
 		if err := s.store.SaveEPGImage(key, img); err != nil {
-			log.Printf("images: %v", err)
+			journal.Errorf("images: %v", err)
 			return
 		}
 		select {
@@ -75,7 +75,7 @@ func (s *Server) findImages(ctx context.Context) {
 		}
 	}
 	if asked > 0 {
-		log.Printf("images: %d titre(s) cherché(s), %d image(s) trouvée(s)", min(asked, imageBatch), found)
+		journal.Infof("images: %d titre(s) cherché(s), %d image(s) trouvée(s)", min(asked, imageBatch), found)
 	}
 }
 

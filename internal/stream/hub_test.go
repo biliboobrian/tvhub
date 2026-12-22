@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tvhub/internal/journal"
 )
 
 // fakeStream plays a synthetic TS in real time: one frame per millisecond,
@@ -459,5 +462,65 @@ func TestLimitAndSessions(t *testing.T) {
 	}
 	if lim.InUse(7) != 0 || lim.InUse(8) != 0 {
 		t.Errorf("connections left in use: %d, %d", lim.InUse(7), lim.InUse(8))
+	}
+}
+
+// The journal is told about the life of a stream: its start, the source
+// that gives nothing, the one that plays, the change of source and the end.
+func TestJournalTellsTheStory(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		got []journal.Event
+	)
+	journal.Start(func(batch []journal.Event) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range batch {
+			if e.Channel == "story" {
+				got = append(got, e)
+			}
+		}
+		return nil
+	})
+	m := NewManager(func(ctx context.Context, s Source) (io.ReadCloser, error) {
+		switch s.Label {
+		case "bad":
+			return nil, errors.New("boom")
+		case "freezes":
+			f := live(ctx, 'A')
+			f.stallAt = 600
+			return f, nil
+		}
+		return live(ctx, 'B'), nil
+	}, testOpts())
+	c, err := m.Subscribe("ch:9", "story", []Source{{Label: "bad"}, {Label: "freezes"}, {Label: "good"}}, "10.0.0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFor(t, c, 1500*time.Millisecond)
+	m.Close("ch:9")
+	journal.Flush()
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []struct{ level, text string }{
+		{journal.Info, "Flux démarré pour 10.0.0.9 : 3 sources actives"},
+		{journal.Warn, "Source « bad » (1/3) : rien reçu"},
+		{journal.Info, "Source « freezes » (2/3) connectée"},
+		{journal.Warn, "Source « freezes » (2/3) arrêtée"},
+		{"", "Changement de source : « freezes » → « good »"},
+		{journal.Info, "Flux arrêté (coupé)"},
+	}
+	i := 0
+	for _, e := range got {
+		if i < len(want) && strings.HasPrefix(e.Message, want[i].text) && (want[i].level == "" || e.Level == want[i].level) && e.Kind == journal.Stream {
+			i++
+		}
+	}
+	if i < len(want) {
+		t.Errorf("no %q event (or not in that order) in:", want[i].text)
+		for _, e := range got {
+			t.Logf("%s %s", e.Level, e.Message)
+		}
 	}
 }

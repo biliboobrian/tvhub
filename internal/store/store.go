@@ -203,7 +203,7 @@ func Open(path string) (*Store, error) {
 	// A single connection keeps SQLite locking trivial. Consequence: never run
 	// a query while a *sql.Rows from another one is still open.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema + historySchema); err != nil {
+	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema + historySchema + journalSchema); err != nil {
 		db.Close()
 		return nil, err
 	}

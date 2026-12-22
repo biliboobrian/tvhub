@@ -153,6 +153,7 @@ Par variables d'environnement (voir `docker-compose.yml`) :
 - **Limite de connexions** : chaque playlist ou portail peut indiquer combien de connexions simultanées son fournisseur accepte. tvhub n'en ouvre jamais plus : une chaîne dont la source est ainsi occupée passe directement à sa source suivante, sans que la source soit comptée en échec. Les tests d'une playlist respectent la même limite.
 - **Test périodique des sources** : les sources des chaînes publiées dont le test a plus de `SOURCE_RETEST_HOURS` sont retestées une par une (10 s chacune), puis celles qui ne jouent plus passent derrière les autres. Une source n'est pas testée pendant que sa chaîne est regardée, ni pendant qu'un autre flux de sa playlist est en lecture.
 - **Historique de lecture** : chaque connexion à une source (durée, volume, façon dont elle s'est terminée) est gardée 90 jours. L'onglet *Statistiques* en tire le temps de lecture par jour, les chaînes les plus regardées et la tenue de chaque source.
+- **Journal** : l'onglet *Journal* garde 14 jours ce qui se passe sur le serveur : chaque lecteur qui se connecte à une chaîne, la quitte ou est refusé (adresse, lecteur, durée, volume), la vie de chaque flux (source connectée, source muette ou bloquée, changement de source à l'image près ou non, tampon vide, abandon, bilan à l'arrêt) et les erreurs du serveur avec leur pile d'appels (rafraîchissements, guides, tests, API, paniques). Il se filtre par type, niveau et texte, et se met à jour en direct. Les mêmes lignes sortent sur la sortie d'erreur (`docker logs`).
 - Quand le dernier spectateur part, la connexion à la source est coupée après `IDLE_TIMEOUT_SECONDS`.
 - Au rafraîchissement d'une playlist (manuel ou automatique), les sources créées depuis celle-ci suivent le changement d'URL de leur flux (identifié par nom + groupe + tvg-id).
 
@@ -209,3 +210,5 @@ go test ./...
 | GET | `/api/epg/now` | Programme en cours et suivant, par chaîne |
 | GET | `/api/status` | Flux actifs |
 | GET | `/api/stats` | Statistiques de la base et de la lecture en cours |
+| GET | `/api/journal` | Journal, du plus récent au plus ancien (`kind`, `level`, `q`, `before`, `after`, `limit`) |
+| DELETE | `/api/journal` | Vide le journal |

@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"fmt"
 	"hash"
 	"hash/fnv"
 	"time"
@@ -72,7 +73,9 @@ type histEntry struct {
 }
 
 type Splicer struct {
-	Log func(format string, args ...any) // optional: one line per source change
+	// OnJoin, when set, is told about each source change: whether the new
+	// source resumed on the exact next frame, and how the decision was made.
+	OnJoin func(matched bool, detail string)
 
 	emit func(Unit)
 	now  func() time.Time
@@ -457,15 +460,15 @@ func (s *Splicer) trySplice() {
 // join releases the frames collected from the new source, from index
 // `from`, on the output timeline given by offset.
 func (s *Splicer) join(from int, offset int64, matched bool) {
-	if s.Log != nil {
+	if s.OnJoin != nil {
 		first, last := int64(0), int64(0)
 		if n := len(s.pendingVid); n > 0 {
 			first, last = s.pending[s.pendingVid[0]].dts, s.pending[s.pendingVid[n-1]].dts
 		}
-		s.Log("join matched=%v from=%d pending=%d video=%d (%.2fs) checked=%d history=%d waited=%s overlap=%.2fs",
-			matched, from, len(s.pending), len(s.pendingVid),
+		s.OnJoin(matched, fmt.Sprintf("from=%d pending=%d video=%d (%.2fs) checked=%d history=%d waited=%s overlap=%.2fs",
+			from, len(s.pending), len(s.pendingVid),
 			float64(last-first)/tsClock, s.checked, min(s.histSeq, historySize), s.now().Sub(s.spliceStart).Round(time.Millisecond),
-			float64(s.lastOut[kVideo]-(first+offset))/tsClock)
+			float64(s.lastOut[kVideo]-(first+offset))/tsClock))
 	}
 	pending := s.pending
 	s.pending, s.pendingVid, s.checked, s.splicing = nil, nil, 0, false

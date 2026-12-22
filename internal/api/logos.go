@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"path"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"tvhub/internal/epg"
+	"tvhub/internal/journal"
 	"tvhub/internal/probe"
 )
 
@@ -177,16 +177,16 @@ func (s *Server) loadLogos(ctx context.Context) bool {
 	}
 	paths, err := fetchLogoPaths(ctx, s.http, s.cfg.UserAgent)
 	if err != nil {
-		log.Printf("logos: catalogue indisponible: %v", err)
+		journal.Errorf("logos: catalogue indisponible: %v", err)
 		return !loaded && statErr == nil
 	}
 	s.logos.build(paths)
 	if raw, err := json.Marshal(paths); err == nil {
 		if err := os.WriteFile(cache, raw, 0o644); err != nil {
-			log.Printf("logos: %v", err)
+			journal.Errorf("logos: %v", err)
 		}
 	}
-	log.Printf("logos: catalogue chargé (%d logos)", len(paths))
+	journal.Infof("logos: catalogue chargé (%d logos)", len(paths))
 	return true
 }
 
@@ -229,8 +229,8 @@ func fetchLogoPaths(ctx context.Context, client *http.Client, userAgent string) 
 func (s *Server) syncLogos() {
 	n, err := s.store.SyncLogos(s.logos.find)
 	if err != nil {
-		log.Printf("logos: %v", err)
+		journal.Errorf("logos: %v", err)
 	} else if n > 0 {
-		log.Printf("logos: %d logo(s) de chaîne mis à jour", n)
+		journal.Infof("logos: %d logo(s) de chaîne mis à jour", n)
 	}
 }

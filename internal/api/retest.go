@@ -3,10 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"sync"
 	"time"
 
+	"tvhub/internal/journal"
 	"tvhub/internal/probe"
 	"tvhub/internal/store"
 )
@@ -51,7 +51,7 @@ func (s *Server) retestSources(ctx context.Context) {
 
 	due, err := s.store.SourcesDue(time.Now().Add(-s.cfg.SourceRetest))
 	if err != nil {
-		log.Printf("retest: %v", err)
+		journal.Errorf("retest: %v", err)
 		return
 	}
 	free := func(d store.DueSource) bool {
@@ -90,7 +90,7 @@ func (s *Server) retestSources(ctx context.Context) {
 			}
 			raw, _ := json.Marshal(res)
 			if err := s.store.SaveSourceTest(d, res.Verdict, res.Score, raw); err != nil {
-				log.Printf("retest: source %d: %v", d.ID, err)
+				journal.Errorf("retest: source %d: %v", d.ID, err)
 			}
 			counts[res.Verdict]++
 		}
@@ -100,9 +100,9 @@ func (s *Server) retestSources(ctx context.Context) {
 	}
 	moved, err := s.store.DemoteDeadSources()
 	if err != nil {
-		log.Printf("retest: %v", err)
+		journal.Errorf("retest: %v", err)
 	}
-	log.Printf("retest: %d sources of channels tested again (%d good, %d fair, %d poor, %d dead), order changed in %d channels",
+	journal.Infof("retest: %d sources of channels tested again (%d good, %d fair, %d poor, %d dead), order changed in %d channels",
 		counts[probe.Good]+counts[probe.Fair]+counts[probe.Poor]+counts[probe.Dead],
 		counts[probe.Good], counts[probe.Fair], counts[probe.Poor], counts[probe.Dead], moved)
 }

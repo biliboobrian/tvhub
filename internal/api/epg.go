@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"tvhub/internal/epg"
+	"tvhub/internal/journal"
 	"tvhub/internal/store"
 )
 
@@ -41,7 +41,10 @@ func (s *Server) Background(ctx context.Context) {
 			s.RefreshDue(ctx)
 			go s.retestSources(ctx)
 			if err := s.store.PrunePlaySessions(); err != nil {
-				log.Printf("history: %v", err)
+				journal.Errorf("history: %v", err)
+			}
+			if err := s.store.PruneJournal(); err != nil {
+				journal.Errorf("journal: %v", err)
 			}
 			if s.loadLogos(ctx) { // weekly
 				s.syncLogos()
@@ -63,7 +66,7 @@ func (s *Server) Background(ctx context.Context) {
 // matched to guide channels right away, programmes follow in the background.
 func (s *Server) guidesChanged() {
 	if _, err := s.store.AutoMatchEPG(); err != nil {
-		log.Printf("guide: %v", err)
+		journal.Errorf("guide: %v", err)
 	}
 	s.syncLogos()
 	select {
@@ -75,7 +78,7 @@ func (s *Server) guidesChanged() {
 func (s *Server) refreshGuides(ctx context.Context) {
 	due, err := s.store.EPGSourcesDue(s.cfg.EPGRefresh)
 	if err != nil {
-		log.Printf("guide: %v", err)
+		journal.Errorf("guide: %v", err)
 		return
 	}
 	for _, src := range due {
@@ -83,7 +86,7 @@ func (s *Server) refreshGuides(ctx context.Context) {
 			return
 		}
 		if err := s.refreshGuide(ctx, src); err != nil {
-			log.Printf("guide %q: %v", src.Name, err)
+			journal.Errorf("guide %q: %v", src.Name, err)
 		}
 	}
 }
@@ -190,7 +193,7 @@ func (s *Server) refreshGuide(ctx context.Context, src store.EPGSource) (err err
 		default:
 		}
 	}
-	log.Printf("guide %q: %d chaînes décrites, %d programmes gardés, %d chaîne(s) associée(s) par leur nom",
+	journal.Infof("guide %q: %d chaînes décrites, %d programmes gardés, %d chaîne(s) associée(s) par leur nom",
 		src.Name, len(chans), len(progs), matched)
 	return nil
 }
@@ -373,7 +376,7 @@ func (s *Server) handleOutputEPG(w http.ResponseWriter, r *http.Request) {
 			bw.WriteString("</programme>\n")
 		})
 	if err != nil {
-		log.Printf("epg.xml: %v", err)
+		journal.Errorf("epg.xml: %v", err)
 	}
 	bw.WriteString("</tv>\n")
 }
