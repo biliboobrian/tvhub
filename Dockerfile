@@ -17,14 +17,22 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/tvhub ./cmd/tvhub
 
 # ---- runtime ----
-FROM alpine:3.22
-RUN apk add --no-cache ffmpeg ca-certificates tzdata
-WORKDIR /app
-COPY --from=build /out/tvhub /app/tvhub
-COPY --from=web /web/dist /app/web
-ENV PORT=8080 DATA_DIR=/data WEB_DIR=/app/web
+# The image is built on FlareSolverr's (Debian, Python, Chromium): the
+# Scraper reads the pages protected against robots without a second
+# container. docker/entrypoint.sh starts both.
+FROM ghcr.io/flaresolverr/flaresolverr:v3.5.2
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/tvhub /opt/tvhub/tvhub
+COPY --from=web /web/dist /opt/tvhub/web
+COPY --chmod=755 docker/entrypoint.sh /opt/tvhub/entrypoint.sh
+WORKDIR /opt/tvhub
+ENV PORT=8080 DATA_DIR=/data WEB_DIR=/opt/tvhub/web
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
-  CMD wget -qO- http://127.0.0.1:${PORT}/healthz || exit 1
-ENTRYPOINT ["/app/tvhub"]
+  CMD curl -fsS -o /dev/null http://127.0.0.1:${PORT}/healthz || exit 1
+ENTRYPOINT ["/usr/bin/dumb-init", "--", "/opt/tvhub/entrypoint.sh"]
+CMD []

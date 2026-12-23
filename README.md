@@ -129,7 +129,8 @@ Par variables d'environnement (voir `docker-compose.yml`) :
 | `RECONNECT_SECONDS` | `120` | Durée pendant laquelle une chaîne qui était en lecture continue d'essayer de se reconnecter quand plus aucune source ne répond (même s'il n'y en a qu'une). Les spectateurs restent connectés et l'image reprend dès qu'une source revient. |
 | `EPG_REFRESH_HOURS` | `12` | Intervalle de retéléchargement des guides TV. |
 | `SOURCE_RETEST_HOURS` | `24` | Âge à partir duquel le test d'une source de chaîne est refait automatiquement. `0` pour ne jamais retester. |
-| `FLARESOLVERR_URL` | *(vide)* | Adresse d'un [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) : le Scraper lui fait lire les pages protégées contre les robots (Cloudflare), puis poursuit seul avec l'autorisation obtenue. Le `docker-compose.yml` fourni en lance un et le déclare. |
+| `FLARESOLVERR_URL` | `http://127.0.0.1:8191` dans l'image Docker, *(vide)* sinon | Adresse d'un [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) : le Scraper lui fait lire les pages protégées contre les robots (Cloudflare), puis poursuit seul avec l'autorisation obtenue. L'image Docker en embarque un, lancé avec tvhub et joignable de lui seul ; donnez une autre adresse pour utiliser le vôtre (celui de l'image n'est alors pas lancé), ou une valeur vide pour vous en passer. |
+| `FLARESOLVERR_LOG_LEVEL` | `warning` | Niveau de détail des messages du FlareSolverr de l'image (`info`, `debug`). |
 | `EPG_DAYS` | `7` | Nombre de jours de programmes conservés. |
 | `DATA_DIR` | `/data` | Emplacement de la base SQLite. |
 
