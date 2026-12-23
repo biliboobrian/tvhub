@@ -6,6 +6,7 @@ import EpgView from './components/EpgView.vue'
 import ImportView from './components/ImportView.vue'
 import EntryBrowser from './components/EntryBrowser.vue'
 import ScrapeView from './components/ScrapeView.vue'
+import WatchesView from './components/WatchesView.vue'
 import StatsView from './components/StatsView.vue'
 import LogsView from './components/LogsView.vue'
 
@@ -28,6 +29,7 @@ export const tabs = [
   { id: 'playlists', label: 'Playlists M3U' },
   { id: 'stalker', label: 'Stalker' },
   { id: 'scrape', label: 'Scraper' },
+  { id: 'watches', label: 'Pages surveillées' },
   { id: 'search', label: 'Recherche' },
   { id: 'import', label: 'Import général' },
   { id: 'epg', label: 'Guide TV' },
@@ -46,6 +48,7 @@ export const router = createRouter({
     ...playlistRoutes('playlists', '/playlists', 'm3u'),
     ...playlistRoutes('stalker', '/stalker', 'stalker'),
     { path: '/scraper', name: 'scrape', component: ScrapeView, meta: { tab: 'scrape' } },
+    { path: '/surveillance', name: 'watches', component: WatchesView, meta: { tab: 'watches' } },
     { path: '/recherche', name: 'search', component: EntryBrowser, meta: { tab: 'search' } },
     { path: '/import', name: 'import', component: ImportView, meta: { tab: 'import' } },
     { path: '/guide', name: 'epg', component: EpgView, meta: { tab: 'epg' } },
