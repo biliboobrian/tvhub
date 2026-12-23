@@ -127,6 +127,11 @@ async function copyUrl() {
         <span>{{ a.done || 0 }} / {{ a.total }}</span>
         <RouterLink :to="{ name: 'scrape' }" class="muted">voir le détail</RouterLink>
       </template>
+      <template v-else-if="a.kind === 'watch'">
+        <strong>Lecture de la page surveillée « {{ a.name }} »</strong>
+        <span class="muted">{{ a.done || 0 }} page(s) lue(s) · {{ a.tried || 0 }} nouvelle(s) source(s) essayée(s) · {{ a.added || 0 }} ajoutée(s)</span>
+        <RouterLink :to="{ name: 'scrape' }" class="muted">voir le détail</RouterLink>
+      </template>
       <template v-else-if="a.kind === 'retest'">
         <strong>Test périodique des sources des chaînes</strong>
         <div class="progress"><span :style="{ width: ((a.done || 0) / a.total) * 100 + '%' }"></span></div>

@@ -203,7 +203,7 @@ func Open(path string) (*Store, error) {
 	// A single connection keeps SQLite locking trivial. Consequence: never run
 	// a query while a *sql.Rows from another one is still open.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema + historySchema + journalSchema); err != nil {
+	if _, err := db.Exec(schema + epgSchema + testSchema + settingsSchema + historySchema + journalSchema + watchSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -297,8 +297,38 @@ func (s *Store) UpdatePlaylist(p Playlist) error {
 		p.Name, p.URL, p.MAC, p.OnlyKnown, p.KeepVOD, p.MaxConns, p.RefreshHours, p.ID))
 }
 
-func (s *Store) DeletePlaylist(id int64) error {
-	return affected(s.db.Exec(`DELETE FROM playlists WHERE id = ?`, id))
+// DeletePlaylist removes a playlist (or a portal) with its streams, and the
+// sources the channels took from it: without it they could not be refreshed
+// and, for a portal, not even played. It returns the channels that lost
+// sources; one left with none is kept, empty.
+func (s *Store) DeletePlaylist(id int64) (channels []int64, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT DISTINCT channel_id FROM sources WHERE playlist_id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var c int64
+		if err := rows.Scan(&c); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		channels = append(channels, c)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM sources WHERE playlist_id = ?`, id); err != nil {
+		return nil, err
+	}
+	if err := affected(tx.Exec(`DELETE FROM playlists WHERE id = ?`, id)); err != nil {
+		return nil, err
+	}
+	return channels, tx.Commit()
 }
 
 func (s *Store) SetPlaylistError(id int64, msg string) error {

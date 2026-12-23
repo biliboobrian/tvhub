@@ -51,3 +51,51 @@ func TestSourceFailed(t *testing.T) {
 		t.Errorf("failure of a removed source: %v", err)
 	}
 }
+
+// Deleting a playlist takes away the sources the channels got from it, and
+// only those.
+func TestDeletePlaylistRemovesItsSources(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p, err := s.CreatePlaylist(Playlist{Name: "liste", URL: "http://x/list.m3u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.CreatePlaylist(Playlist{Name: "autre", URL: "http://y/list.m3u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.CreateChannel(Channel{Name: "TF1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []Source{
+		{ChannelID: c.ID, URL: "http://x/1.ts", PlaylistID: p.ID, EntryKey: "k1", Enabled: true},
+		{ChannelID: c.ID, URL: "http://y/1.ts", PlaylistID: other.ID, EntryKey: "k1", Enabled: true},
+		{ChannelID: c.ID, URL: "http://z/1.ts", Enabled: true},
+	} {
+		added, err := s.AddSource(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if src.PlaylistID != 0 { // as an import from the playlist records it
+			if _, err := s.db.Exec(`UPDATE sources SET playlist_id = ?, entry_key = ? WHERE id = ?`, src.PlaylistID, src.EntryKey, added.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	channels, err := s.DeletePlaylist(p.ID)
+	if err != nil || len(channels) != 1 || channels[0] != c.ID {
+		t.Fatalf("channels touched: %v, %v", channels, err)
+	}
+	got, err := s.GetChannel(c.ID)
+	if err != nil || len(got.Sources) != 2 || got.Sources[0].URL != "http://y/1.ts" || got.Sources[1].URL != "http://z/1.ts" {
+		t.Fatalf("sources left: %+v, %v", got.Sources, err)
+	}
+	if _, err := s.DeletePlaylist(p.ID); err != ErrNotFound {
+		t.Fatalf("deleting it twice: %v", err)
+	}
+}

@@ -103,7 +103,7 @@ func (s *Server) handleScrape(w http.ResponseWriter, r *http.Request) {
 	page := scrape.Page{Text: in.Text}
 	if in.URL = strings.TrimSpace(in.URL); in.URL != "" {
 		var err error
-		if page, err = scrape.Fetch(r.Context(), in.URL, in.Login); err != nil {
+		if page, err = scrape.FetchVia(r.Context(), in.URL, in.Login, s.cfg.SolverURL); err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
@@ -112,11 +112,29 @@ func (s *Server) handleScrape(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	found := scrape.Find(page.Text, page.Host)
-	playlists, err := s.store.ListPlaylists()
+	rows, err := s.scrapedRows(scrape.Find(page.Text, page.Host))
 	if err != nil {
 		fail(w, err)
 		return
+	}
+
+	s.scrapeMu.Lock()
+	if s.scraped.Running { // started while the page was being read
+		s.scrapeMu.Unlock()
+		writeErr(w, http.StatusConflict, busy)
+		return
+	}
+	s.scraped = scrapeSession{Source: in.URL, Scanned: true, Rows: rows, Files: page.Files, Denied: page.Denied}
+	s.scrapeMu.Unlock()
+	writeJSON(w, http.StatusOK, s.scrapeState())
+}
+
+// scrapedRows lists what a page gave, telling what is already one of our
+// playlists.
+func (s *Server) scrapedRows(found scrape.Result) ([]scrapedRow, error) {
+	playlists, err := s.store.ListPlaylists()
+	if err != nil {
+		return nil, err
 	}
 	known := map[string]bool{}
 	for _, p := range playlists {
@@ -133,16 +151,7 @@ func (s *Server) handleScrape(w http.ResponseWriter, r *http.Request) {
 	for _, p := range found.Portals {
 		rows = append(rows, scrapedRow{Key: "stalker|" + p.URL + "|" + p.MAC, Kind: store.KindStalker, URL: p.URL, MAC: p.MAC, Known: known[portalKey(p.URL, p.MAC)]})
 	}
-
-	s.scrapeMu.Lock()
-	if s.scraped.Running { // started while the page was being read
-		s.scrapeMu.Unlock()
-		writeErr(w, http.StatusConflict, busy)
-		return
-	}
-	s.scraped = scrapeSession{Source: in.URL, Scanned: true, Rows: rows, Files: page.Files, Denied: page.Denied}
-	s.scrapeMu.Unlock()
-	writeJSON(w, http.StatusOK, s.scrapeState())
+	return rows, nil
 }
 
 // handleScrapeImport adds the chosen rows as playlists, one after the
@@ -160,6 +169,10 @@ func (s *Server) handleScrapeImport(w http.ResponseWriter, r *http.Request) {
 	chosen := map[string]bool{}
 	for _, k := range in.Keys {
 		chosen[k] = true
+	}
+	if _, checking := s.watchActivity(); checking {
+		writeErr(w, http.StatusConflict, errors.New("une page surveillée est en cours de lecture : attendez sa fin avant d'ajouter la sélection"))
+		return
 	}
 	s.scrapeMu.Lock()
 	if s.scraped.Running {

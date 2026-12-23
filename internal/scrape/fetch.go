@@ -1,7 +1,9 @@
 package scrape
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -44,6 +46,10 @@ type Login struct {
 type Page struct {
 	Text string // the page, followed by the text files attached to its posts
 	Host string
+	URL  string // its address, once the redirections followed
+	// Next is the address of the page that follows it in its thread, when
+	// the forum announces one.
+	Next string
 	// Attached files (forum attachments) that were read, and those the
 	// forum refused: these usually ask for a member account.
 	Files, Denied int
@@ -53,41 +59,109 @@ type Page struct {
 // to it by a forum. With a login, it first signs in to the forum of the
 // page, so that what is kept for its members is part of the text.
 func Fetch(ctx context.Context, pageURL string, login *Login) (Page, error) {
+	return FetchVia(ctx, pageURL, login, "")
+}
+
+// FetchVia is Fetch through a FlareSolverr endpoint (solver, "" for none):
+// a site that only answers to real browsers (Cloudflare) is read by it
+// once, then directly, with the clearance it obtained.
+func FetchVia(ctx context.Context, pageURL string, login *Login, solver string) (Page, error) {
+	var page Page
+	err := Walk(ctx, pageURL, login, 1, solver, func(p Page) error {
+		page = p
+		return nil
+	})
+	return page, err
+}
+
+// pageDelay is the pause between two pages of a thread.
+var pageDelay = time.Second
+
+// Walk reads a page like Fetch, then the pages that follow it in its thread
+// (the forum names them: see Page.Next), max pages at most, in one session
+// of the forum. Each page is given to each as soon as it is read; an error
+// of each ends the walk. A page that cannot be read after the first one
+// ends it too, with its error: what was read before has been given.
+func Walk(ctx context.Context, pageURL string, login *Login, max int, solver string, each func(Page) error) error {
 	u, err := url.Parse(pageURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return Page{}, errors.New("l'URL doit commencer par http:// ou https://")
+		return errors.New("l'URL doit commencer par http:// ou https://")
 	}
 	jar, _ := cookiejar.New(nil)
-	f := &fetcher{ctx: ctx, http: &http.Client{Timeout: pageTimeout, Jar: jar}}
+	f := &fetcher{ctx: ctx, http: &http.Client{Timeout: pageTimeout, Jar: jar}, agent: browserAgent, solver: strings.TrimSpace(solver)}
 	text, at, err := f.get(u.String(), "")
 	if err != nil {
-		return Page{}, err
+		return err
 	}
 	if login != nil && login.Username != "" {
 		if err := f.signIn(at, text, *login); err != nil {
-			return Page{}, err
+			return err
 		}
 		if text, at, err = f.get(u.String(), ""); err != nil {
-			return Page{}, err
+			return err
 		}
 	}
-	page := Page{Host: u.Hostname()}
-	var all strings.Builder
-	all.WriteString(text)
-	for _, link := range attachments(at, text) {
-		file, err := f.file(link, at.String())
-		if err != nil {
-			page.Denied++
+	seen := map[string]bool{}
+	for n := 1; ; n++ {
+		seen[at.String()] = true
+		page := Page{Host: at.Hostname(), URL: at.String(), Next: nextPage(at, text)}
+		var all strings.Builder
+		all.WriteString(text)
+		for _, link := range attachments(at, text) {
+			file, err := f.file(link, at.String())
+			if err != nil {
+				page.Denied++
+				continue
+			}
+			if file != "" {
+				page.Files++
+				all.WriteString("\n\n")
+				all.WriteString(file)
+			}
+		}
+		page.Text = all.String()
+		if err := each(page); err != nil {
+			return err
+		}
+		if n >= max || page.Next == "" || seen[page.Next] {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pageDelay):
+		}
+		if text, at, err = f.get(page.Next, page.URL); err != nil {
+			return err
+		}
+	}
+}
+
+var (
+	// The next page of a thread: <link rel="next"> or <a rel="next"> (phpBB,
+	// XenForo and many others), or the "next" arrow of XenForo.
+	nextTagRe = regexp.MustCompile(`(?is)<(?:a|link)\b[^>]*(?:\brel\s*=\s*["']?next\b|pageNav-jump--next)[^>]*>`)
+	hrefRe    = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+)
+
+// nextPage is the address of the page that follows, on the same server.
+func nextPage(at *url.URL, page string) string {
+	for _, tag := range nextTagRe.FindAllString(page, -1) {
+		m := hrefRe.FindStringSubmatch(tag)
+		if m == nil {
 			continue
 		}
-		if file != "" {
-			page.Files++
-			all.WriteString("\n\n")
-			all.WriteString(file)
+		rel, err := url.Parse(html.UnescapeString(m[1] + m[2]))
+		if err != nil {
+			continue
+		}
+		next := at.ResolveReference(rel)
+		next.Fragment = ""
+		if next.Host == at.Host && (next.Scheme == "http" || next.Scheme == "https") && next.String() != at.String() {
+			return next.String()
 		}
 	}
-	page.Text = all.String()
-	return page, nil
+	return ""
 }
 
 var (
@@ -130,7 +204,7 @@ func (f *fetcher) file(link, referer string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", browserAgent)
+	req.Header.Set("User-Agent", f.agent)
 	req.Header.Set("Referer", referer)
 	resp, err := f.http.Do(req)
 	if err != nil {
@@ -163,12 +237,16 @@ func (f *fetcher) file(link, referer string) (string, error) {
 }
 
 type fetcher struct {
-	ctx  context.Context
-	http *http.Client
+	ctx   context.Context
+	http  *http.Client
+	agent string // User-Agent sent; FlareSolverr's own once a page was solved
+	// solver, when set, is the base URL of a FlareSolverr instance used to
+	// get past an anti-bot check. See solve.
+	solver string
 }
 
 func (f *fetcher) do(req *http.Request, referer string) (string, *url.URL, error) {
-	req.Header.Set("User-Agent", browserAgent)
+	req.Header.Set("User-Agent", f.agent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "fr,en;q=0.8")
 	if referer != "" {
@@ -180,9 +258,14 @@ func (f *fetcher) do(req *http.Request, referer string) (string, *url.URL, error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		// An anti-bot check only a real browser passes: no account helps.
+		// An anti-bot check only a real browser passes. FlareSolverr, when
+		// one is set, drives a real browser through it; otherwise no account
+		// helps and the page has to be pasted by hand.
 		head, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if resp.Header.Get("Cf-Mitigated") == "challenge" || strings.Contains(string(head), "Just a moment...") {
+			if f.solver != "" && req.Method == http.MethodGet {
+				return f.solve(req.URL.String())
+			}
 			return "", nil, ErrBotCheck
 		}
 		return string(head), nil, fmt.Errorf("page inaccessible: %w %s", errStatus, resp.Status)
@@ -192,6 +275,69 @@ func (f *fetcher) do(req *http.Request, referer string) (string, *url.URL, error
 		return "", nil, fmt.Errorf("page inaccessible: %w", err)
 	}
 	return string(body), resp.Request.URL, nil // the address after the redirections
+}
+
+// flareResp is the part of a FlareSolverr /v1 answer that tvhub reads.
+type flareResp struct {
+	Status   string `json:"status"`
+	Message  string `json:"message"`
+	Solution struct {
+		URL       string `json:"url"`
+		UserAgent string `json:"userAgent"`
+		Response  string `json:"response"`
+		Cookies   []struct {
+			Name   string `json:"name"`
+			Value  string `json:"value"`
+			Domain string `json:"domain"`
+			Path   string `json:"path"`
+		} `json:"cookies"`
+	} `json:"solution"`
+}
+
+// solve asks FlareSolverr to open rawURL in a real browser and pass the
+// anti-bot check, and returns the page it got. The clearance cookies and
+// the browser's User-Agent are kept, so the rest of the site (login,
+// attachments, following pages) is then read directly, without FlareSolverr.
+func (f *fetcher) solve(rawURL string) (string, *url.URL, error) {
+	payload, _ := json.Marshal(map[string]any{"cmd": "request.get", "url": rawURL, "maxTimeout": 60000})
+	req, err := http.NewRequestWithContext(f.ctx, http.MethodPost, strings.TrimRight(f.solver, "/")+"/v1", bytes.NewReader(payload))
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("FlareSolverr injoignable (%s) : %w", f.solver, err)
+	}
+	defer resp.Body.Close()
+	var out flareResp
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxPageBytes)).Decode(&out); err != nil {
+		return "", nil, fmt.Errorf("FlareSolverr : réponse illisible : %w", err)
+	}
+	if out.Status != "ok" {
+		msg := out.Message
+		if msg == "" {
+			msg = resp.Status
+		}
+		return "", nil, fmt.Errorf("FlareSolverr n'a pas pu lire la page : %s", msg)
+	}
+	final, err := url.Parse(out.Solution.URL)
+	if err != nil || final.Host == "" {
+		if final, err = url.Parse(rawURL); err != nil {
+			return "", nil, err
+		}
+	}
+	if ua := strings.TrimSpace(out.Solution.UserAgent); ua != "" {
+		f.agent = ua // the clearance cookie is tied to the browser's own agent
+	}
+	var cookies []*http.Cookie
+	for _, c := range out.Solution.Cookies {
+		cookies = append(cookies, &http.Cookie{Name: c.Name, Value: c.Value, Domain: strings.TrimPrefix(c.Domain, "."), Path: c.Path})
+	}
+	if len(cookies) > 0 {
+		f.http.Jar.SetCookies(final, cookies)
+	}
+	return out.Solution.Response, final, nil
 }
 
 func (f *fetcher) get(rawURL, referer string) (string, *url.URL, error) {

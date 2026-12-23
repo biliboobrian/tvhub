@@ -56,6 +56,7 @@ type Server struct {
 
 	scrapeMu sync.Mutex
 	scraped  scrapeSession // last page read by the Scraper tab, and its import
+	watch    watchState    // periodic check of the pages it watches
 
 	testMu sync.Mutex
 	tests  map[int64]*testJob // playlist id -> last test run
@@ -128,6 +129,10 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/scrape", s.handleScrape)
 	admin("POST /api/scrape/import", s.handleScrapeImport)
 	admin("DELETE /api/scrape/import", s.handleScrapeCancel)
+	admin("GET /api/scrape/watches", s.handleListWatches)
+	admin("POST /api/scrape/watches", s.handleSaveWatch)
+	admin("DELETE /api/scrape/watches/{id}", s.handleDeleteWatch)
+	admin("POST /api/scrape/watches/{id}/check", s.handleCheckWatch)
 
 	admin("GET /api/epg/sources", s.handleListGuides)
 	admin("POST /api/epg/sources", s.handleAddGuide)
@@ -507,10 +512,17 @@ func (s *Server) handleDeletePlaylist(w http.ResponseWriter, r *http.Request) {
 	if job := s.testJob(pathID(r)); job != nil {
 		job.cancel()
 	}
-	if err := s.store.DeletePlaylist(pathID(r)); err != nil {
+	p, _ := s.store.GetPlaylist(pathID(r))
+	channels, err := s.store.DeletePlaylist(pathID(r))
+	if err != nil {
 		fail(w, err)
 		return
 	}
+	// The channels being played start again on the sources they have left.
+	for _, id := range channels {
+		s.mgr.Close(hubKey(id))
+	}
+	journal.Infof("playlist %q supprimée, avec ses sources dans %d chaîne(s)", p.Name, len(channels))
 	w.WriteHeader(http.StatusNoContent)
 }
 

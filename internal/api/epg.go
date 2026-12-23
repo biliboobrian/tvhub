@@ -40,6 +40,7 @@ func (s *Server) Background(ctx context.Context) {
 		case <-tick.C:
 			s.RefreshDue(ctx)
 			go s.retestSources(ctx)
+			go s.checkWatches(ctx)
 			if err := s.store.PrunePlaySessions(); err != nil {
 				journal.Errorf("history: %v", err)
 			}

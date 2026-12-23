@@ -8,8 +8,13 @@ services:
       - "${TVHUB_PORT:-8080}:8080"
     volumes:
       - ./data:/data
+    depends_on:
+      - flaresolverr
     environment:
       TZ: Europe/Paris
+      # Le Scraper passe par FlareSolverr pour lire les pages protégées contre
+      # les robots (Cloudflare). Vide : ces pages ne sont pas lues.
+      FLARESOLVERR_URL: http://flaresolverr:8191
       # Adresse publique du serveur, telle que vos lecteurs la voient. Si elle
       # est vide, elle est déduite de l'adresse utilisée pour télécharger le M3U.
       # BASE_URL: http://192.168.1.10:8080
@@ -18,3 +23,13 @@ services:
       # ADMIN_PASSWORD: change-moi
       # Protège le M3U et les flux : ils exigeront ?token=...
       # STREAM_TOKEN: un-secret
+
+  # Navigateur qui passe les vérifications anti-robots à la place de tvhub.
+  # Joignable seulement par tvhub : aucun port n'est publié.
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: tvhub-flaresolverr
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Paris
+      LOG_LEVEL: info

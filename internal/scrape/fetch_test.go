@@ -2,7 +2,9 @@ package scrape
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -173,5 +175,133 @@ func TestFetchXenForoAttachments(t *testing.T) {
 
 	if _, err = Fetch(context.Background(), topic, &Login{"moi", "wrong"}); err == nil || !strings.Contains(err.Error(), "Incorrect password") {
 		t.Errorf("wrong password: err = %v", err)
+	}
+}
+
+// Walk follows the pages of a thread, as phpBB (rel="next") and XenForo
+// (the "next" arrow) announce them, without leaving the server.
+func TestWalkFollowsPages(t *testing.T) {
+	pageDelay = 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/threads/x.1/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `un <link rel="prev" href="/threads/x.1/page-0" /> <a href="/threads/x.1/page-2" class="pageNav-jump pageNav-jump--next">Suivant</a>`)
+	})
+	mux.HandleFunc("/threads/x.1/page-2", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `deux <a rel='next' class="button" href='page-3?a=1&amp;b=2#top'>›</a>`)
+	})
+	mux.HandleFunc("/threads/x.1/page-3", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "a=1&b=2" {
+			t.Errorf("page 3 asked with %q", r.URL.RawQuery)
+		}
+		fmt.Fprint(w, `trois <a rel="next" href="https://elsewhere.example/page-4">ailleurs</a> <link rel="next" href="/threads/x.1/page-4">`)
+	})
+	mux.HandleFunc("/threads/x.1/page-4", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `quatre <a rel="next" href="/threads/x.1/page-2">boucle</a>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	walk := func(max int) (texts []string, last string) {
+		t.Helper()
+		err := Walk(context.Background(), srv.URL+"/threads/x.1/", nil, max, "", func(p Page) error {
+			texts = append(texts, strings.Fields(p.Text)[0])
+			last = p.URL
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if texts, last := walk(2); !reflect.DeepEqual(texts, []string{"un", "deux"}) || last != srv.URL+"/threads/x.1/page-2" {
+		t.Errorf("two pages at most: %v, stopped on %s", texts, last)
+	}
+	// The thread loops back to a page already read: the walk ends.
+	if texts, _ := walk(50); !reflect.DeepEqual(texts, []string{"un", "deux", "trois", "quatre"}) {
+		t.Errorf("whole thread: %v", texts)
+	}
+	if page, err := Fetch(context.Background(), srv.URL+"/threads/x.1/page-4", nil); err != nil || page.Next != srv.URL+"/threads/x.1/page-2" {
+		t.Errorf("Fetch: next %q, %v", page.Next, err)
+	}
+}
+
+// A Cloudflare-protected site is read through FlareSolverr: the first page
+// comes from the solver, and the clearance it returns lets the following
+// pages be read directly.
+func TestFetchViaSolver(t *testing.T) {
+	pageDelay = 0
+	var site *httptest.Server
+	cleared := func(r *http.Request) bool {
+		c, err := r.Cookie("cf_clearance")
+		return err == nil && c.Value == "ok"
+	}
+	page := func(body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("User-Agent") != "FlareBrowser/1.0" || !cleared(r) {
+				w.Header().Set("Cf-Mitigated", "challenge")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, "<html><body>Just a moment...</body></html>")
+				return
+			}
+			fmt.Fprint(w, body)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/t", page(`un http://tv.example/a.m3u <a rel="next" href="/t2">›</a>`))
+	mux.HandleFunc("/t2", page(`deux http://tv.example/b.m3u`))
+	site = httptest.NewServer(mux)
+	defer site.Close()
+
+	solves := 0
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Cmd string `json:"cmd"`
+			URL string `json:"url"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		if in.Cmd != "request.get" {
+			t.Errorf("FlareSolverr asked %q", in.Cmd)
+		}
+		solves++
+		// The browser passed the challenge and saw the real page.
+		cli := &http.Client{}
+		req, _ := http.NewRequest("GET", in.URL, nil)
+		req.Header.Set("User-Agent", "FlareBrowser/1.0")
+		req.AddCookie(&http.Cookie{Name: "cf_clearance", Value: "ok"})
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		out := map[string]any{"status": "ok", "message": "Challenge solved!", "solution": map[string]any{
+			"url": in.URL, "status": 200, "userAgent": "FlareBrowser/1.0", "response": string(body),
+			"cookies": []map[string]any{{"name": "cf_clearance", "value": "ok", "domain": "", "path": "/"}},
+		}}
+		json.NewEncoder(w).Encode(out)
+	}))
+	defer flare.Close()
+
+	// Without a solver, the protected page cannot be read.
+	if _, err := Fetch(context.Background(), site.URL+"/t", nil); err != ErrBotCheck {
+		t.Fatalf("without solver: %v", err)
+	}
+
+	// With one, the first page is solved and the next is read directly.
+	var texts []string
+	err := Walk(context.Background(), site.URL+"/t", nil, 5, flare.URL, func(p Page) error {
+		texts = append(texts, strings.Fields(p.Text)[0])
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("via solver: %v", err)
+	}
+	if len(texts) != 2 || texts[0] != "un" || texts[1] != "deux" {
+		t.Fatalf("pages read: %v", texts)
+	}
+	// Only the first page needed the solver; the second was read directly
+	// with the clearance it returned.
+	if solves != 1 {
+		t.Fatalf("FlareSolverr called %d times, want 1", solves)
 	}
 }

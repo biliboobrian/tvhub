@@ -36,6 +36,8 @@ type Config struct {
 	EPGDays    time.Duration // how far ahead programmes are kept
 
 	SourceRetest time.Duration // how often the sources of the channels are tested again; 0 = never
+
+	SolverURL string // FlareSolverr base URL for Cloudflare-protected pages; empty = none
 }
 
 func Load() Config {
@@ -61,6 +63,7 @@ func Load() Config {
 		EPGRefresh:        time.Duration(max(envFloat("EPG_REFRESH_HOURS", 12), 1) * float64(time.Hour)),
 		EPGDays:           time.Duration(max(envFloat("EPG_DAYS", 7), 1) * 24 * float64(time.Hour)),
 		SourceRetest:      time.Duration(envFloat("SOURCE_RETEST_HOURS", 24) * float64(time.Hour)),
+		SolverURL:         strings.TrimRight(env("FLARESOLVERR_URL", ""), "/"),
 	}
 }
 

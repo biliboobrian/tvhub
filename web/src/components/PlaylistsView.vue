@@ -21,6 +21,19 @@ const mine = (list) => list.filter((p) => (p.kind || 'm3u') === props.kind)
 
 const playlists = ref([])
 const loaded = ref(false)
+
+// Search by name or origin (address, MAC address): every word must be found,
+// whatever the case and the accents.
+const search = ref('')
+const plain = (v) => (v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+const shown = computed(() => {
+  const words = plain(search.value).split(/\s+/).filter(Boolean)
+  if (!words.length) return playlists.value
+  return playlists.value.filter((p) => {
+    const text = plain(`${p.name} ${p.url || 'Fichier importé'} ${p.mac || ''}`)
+    return words.every((w) => text.includes(w))
+  })
+})
 const browsing = computed(() => (props.id != null && !props.action && playlists.value.find((p) => p.id === props.id)) || null)
 const busy = ref(null) // id being refreshed, or 'form'
 const progress = ref('') // "2 / 5" while several playlists are being added
@@ -153,7 +166,7 @@ async function refresh(p) {
 }
 
 async function remove(p) {
-  if (!confirm(`Supprimer ${stalker.value ? 'le portail' : 'la playlist'} « ${p.name} » ?${stalker.value ? '\nLes sources créées depuis ce portail ne pourront plus être lues.' : ''}\nLes chaînes déjà créées gardent leurs sources.`)) return
+  if (!confirm(`Supprimer ${stalker.value ? 'le portail' : 'la playlist'} « ${p.name} » ?\nLes sources que les chaînes en ont tirées seront supprimées aussi ; les chaînes restent, même sans source.`)) return
   const ok = await attempt(async () => {
     await api.del(`/api/playlists/${p.id}`)
     return true
@@ -194,15 +207,21 @@ onMounted(load)
 
   <section v-else-if="id == null || action">
     <div class="section-head">
-      <h1>{{ stalker ? 'Portails Stalker' : 'Playlists M3U' }} <span class="count" v-if="playlists.length">{{ playlists.length }}</span></h1>
+      <h1>{{ stalker ? 'Portails Stalker' : 'Playlists M3U' }} <span class="count" v-if="playlists.length">{{ search.trim() ? `${shown.length} / ${playlists.length}` : playlists.length }}</span></h1>
       <span class="muted">{{ stalker ? 'Les portails Stalker (boîtiers MAG) de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.' : 'Les M3U de vos fournisseurs : on y pioche les flux qui deviennent des chaînes ou des sources.' }}</span>
       <span class="spacer"></span>
+      <input v-if="playlists.length" v-model="search" type="search" :placeholder="stalker ? 'Nom, adresse ou MAC…' : 'Nom ou adresse…'" :aria-label="stalker ? 'Chercher un portail par son nom, son adresse ou son adresse MAC' : 'Chercher une playlist par son nom ou son adresse'" />
       <button class="btn primary" @click="router.push({ name: `${tab}-add` })">{{ stalker ? 'Ajouter un portail' : 'Ajouter une playlist' }}</button>
     </div>
 
     <p v-if="loaded && !playlists.length" class="empty">{{ stalker ? 'Aucun portail. Ajoutez-en un avec son URL et l’adresse MAC de votre abonnement.' : 'Aucune playlist. Ajoutez un M3U par URL ou depuis un fichier.' }}</p>
 
-    <table v-if="playlists.length" class="table">
+    <p v-if="playlists.length && !shown.length" class="empty">
+      {{ stalker ? 'Aucun portail' : 'Aucune playlist' }} ne correspond à « {{ search.trim() }} ».
+      <button class="btn" @click="search = ''">Effacer la recherche</button>
+    </p>
+
+    <table v-if="shown.length" class="table">
       <thead>
         <tr>
           <th>Nom</th>
@@ -215,7 +234,7 @@ onMounted(load)
         </tr>
       </thead>
       <tbody>
-        <tr v-for="p in playlists" :key="p.id">
+        <tr v-for="p in shown" :key="p.id">
           <td>
             <strong>{{ p.name }}</strong>
             <div v-if="jobOf(p)" class="small warn-text">
